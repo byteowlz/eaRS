@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Parallel transcription demo for ears server with kyutai model
+# Parallel transcription demo for the ears server (multiple concurrent streams)
 # Creates a 3x3 tmux grid showing 9 concurrent transcription streams
 #
 # Usage:

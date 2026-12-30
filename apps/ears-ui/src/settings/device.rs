@@ -50,7 +50,11 @@ mod pages;
 pub(super) mod ranges;
 #[path = "device_value_entry.rs"]
 mod value_entry;
-use super::device_layout::{DICT_ROWS, PROFILE_ROWS};
+use super::device_layout::{DICT_ROWS, PROFILE_ROWS, receiver};
+#[path = "device_recognition.rs"]
+mod recognition;
+#[path = "device_speaker.rs"]
+mod speaker;
 
 fn page_id(tab: Tab) -> &'static str {
     match tab {
@@ -68,6 +72,7 @@ pub(super) enum Request {
     Navigate(Tab),
     Live(LiveSetting, f32),
     Server(String),
+    WakeEnabled(bool),
 }
 
 pub(super) fn attach(
@@ -82,22 +87,8 @@ pub(super) fn attach(
     cx.subscribe_in(
         &native,
         window,
-        |this, native, request: &Request, window, cx| match request {
-            Request::Navigate(tab) => {
-                // Keep the host's tab (and the remembered tab) in step with the device.
-                this.select_tab(*tab, window, cx);
-            }
-            Request::Live(setting, value) => {
-                this.commit_live(*setting, *value, cx);
-                let error = this.live_error.clone();
-                native.update(cx, |native, cx| native.live_result(error, cx));
-            }
-            Request::Server(alias) => {
-                let alias = alias.clone();
-                this.server
-                    .update(cx, |field, cx| field.set_text(&alias, cx));
-                this.apply_server(cx);
-            }
+        |this, native, request: &Request, window, cx| {
+            this.receiver_request(native, request, window, cx)
         },
     )
     .detach();
@@ -131,6 +122,9 @@ pub(super) struct NativeSettings {
     waiting_input: Option<Option<String>>,
     server_choice: Option<String>,
     help: Option<String>,
+    /// Bumped on every hover change; a pending help update applies only if
+    /// the pointer is still resting on the same control after `HELP_DWELL`.
+    help_generation: u64,
     message: Option<Message>,
     test: TestCapture,
     #[cfg(target_os = "macos")]
@@ -140,12 +134,14 @@ pub(super) struct NativeSettings {
     value_entry: Option<value_entry::ValueEntry>,
     editor: Option<super::layout_editor::LayoutEditor>,
     page: Tab,
+    details: receiver::Details,
     text: std::collections::BTreeMap<&'static str, Entity<crate::ui::text_input::TextInput>>,
     dict_page: usize,
     prof_page: usize,
     dict_entries: Vec<(String, Vec<String>)>,
     dict_file: Option<String>,
     profile: pages::ProfileEdit,
+    speaker: speaker::Setup,
 }
 impl EventEmitter<Request> for NativeSettings {}
 
@@ -183,14 +179,29 @@ impl NativeSettings {
         })
         .detach();
         cx.subscribe(&device, |this, _, hover: &Hover, cx| {
+            // Sweeping the pointer across controls must not flicker the
+            // footer: help changes only after the pointer rests for a moment.
             let help = hover.0.as_deref().and_then(|id| this.help_for(id, cx));
-            if help != this.help {
-                this.help = help;
-                this.sync(cx);
+            this.help_generation += 1;
+            if help == this.help {
+                return;
             }
+            let generation = this.help_generation;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(HELP_DWELL).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.help_generation == generation {
+                        this.help = help;
+                        this.sync(cx);
+                    }
+                });
+            })
+            .detach();
         })
         .detach();
         cx.observe(&model, |this, _, cx| this.sync(cx)).detach();
+        // Closing Settings ends the speaker test and resumes dictation paused for setup.
+        cx.on_release(|this, cx| this.speaker_release(cx)).detach();
         #[cfg(target_os = "macos")]
         cx.observe(&device, |_, _, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, window, cx| {
@@ -218,6 +229,7 @@ impl NativeSettings {
             waiting_input: None,
             server_choice: None,
             help: None,
+            help_generation: 0,
             message: None,
             test: TestCapture::default(),
             #[cfg(target_os = "macos")]
@@ -227,15 +239,23 @@ impl NativeSettings {
             value_entry: None,
             editor,
             page,
+            details: Default::default(),
             text,
             dict_page: 0,
             prof_page: 0,
             dict_entries: Vec::new(),
             dict_file: None,
             profile: Default::default(),
+            speaker: Default::default(),
         };
         this.reload_entries(cx);
         this.refresh_inputs(cx);
+        if this.model.read(cx).configuration_is_preview
+            && std::env::args().any(|a| a == "--preview-settings-speaker")
+        {
+            this.preview_speaker(cx);
+        }
+        this.sync(cx);
         this
     }
     pub(super) fn focus(&self, window: &mut Window, cx: &gpui::App) {
@@ -325,17 +345,14 @@ impl NativeSettings {
         if let Some(help) = &self.help {
             return (help.clone(), false);
         }
-        let start = scene::shortcut_text(Some(&model.hotkeys.toggle));
         let idle = if model.setup_mode {
-            "Choose a server below and press Use to start dictation.".to_owned()
+            "Choose a server and Connect to start dictation.".to_owned()
         } else {
             match model.connection {
-                ears::dictation::ConnectionState::Connected => {
-                    format!("Ready. Press {start} to dictate, or Test to try it here.")
-                }
-                ears::dictation::ConnectionState::Connecting => "Connecting to the server…".into(),
+                ears::dictation::ConnectionState::Connected => String::new(),
+                ears::dictation::ConnectionState::Connecting => String::new(),
                 ears::dictation::ConnectionState::Disconnected => {
-                    "The server is offline. Check Server below.".into()
+                    "The server is offline. Check Server above.".into()
                 }
             }
         };
@@ -346,6 +363,7 @@ impl NativeSettings {
 
     fn sync(&mut self, cx: &mut Context<Self>) {
         self.observe_test(cx);
+        self.observe_speaker(cx);
         let model = self.model.read(cx).clone_view();
         self.observe_input(&model, cx);
         let (message, newest) = self.display_message(&model);
@@ -365,16 +383,22 @@ impl NativeSettings {
             .model
             .read_with(cx, |m, _| (m.core.clone(), m.ui.clone()));
         let range_preview = self.range_preview;
+        let details = self.details;
+        let speaker_new = self.speaker.shown().new;
+        let speaker = &self.speaker;
         self.device.update(cx, |view, cx| {
             view.set_keyboard_enabled(listening.is_none() && !editing);
             view.edit_snapshot(
                 |s| {
-                    let (cols, rows) = scene::capacity(s, "display");
-                    scene::text(
-                        s,
-                        "display",
-                        scene::display_text(&message, cols, rows, newest),
-                    );
+                    // The footer display is always lit: idle shows a quiet line.
+                    let shown = if message.is_empty() {
+                        receiver::IDLE
+                    } else {
+                        message.as_str()
+                    };
+                    let (cols, rows) = receiver::display_capacity(s);
+                    let lines = scene::display_text(shown, cols, rows, newest);
+                    receiver::set_display_lines(s, &lines);
                     // The microphone glows while a test runs; the label is the accessible name.
                     scene::label(s, "test", if test_on { "Stop test" } else { "Test" });
                     pages.write(s);
@@ -386,8 +410,10 @@ impl NativeSettings {
                     scene::enable(s, "mic.next", mic_labels.len() > 1);
                     scene::enable(s, "mic", mic_labels.len() > 1);
                     write_shortcuts(s, &model.hotkeys, listening);
-                    write_settings(s, &model, &server_choice);
+                    write_settings(s, &model);
                     ranges::write(s, &range_core, &range_ui, range_preview);
+                    speaker::write(speaker, details, s, &model);
+                    recognition::update(s, &model, &server_choice, details, speaker_new, editing);
                 },
                 cx,
             );
@@ -526,6 +552,12 @@ impl NativeSettings {
             );
             return;
         }
+        if self.recognition_action(id, cx) {
+            return;
+        }
+        if self.speaker_action(id, cx) {
+            return;
+        }
         if self.page_action(id, cx) {
             return;
         }
@@ -614,15 +646,64 @@ impl NativeSettings {
                     self.model.update(cx, |m, cx| m.set_hotkey_mode(mode, cx));
                     self.say(format!("Key mode: {label}."), cx);
                 } else if let Some(delta) = step(id, "language") {
-                    let current = self
-                        .model
-                        .read(cx)
-                        .language
-                        .clone()
-                        .unwrap_or_else(|| "auto".into());
-                    let (code, _) = cycle(&LANGUAGES, |(c, _)| *c == current, delta);
-                    self.model
-                        .update(cx, |m, cx| m.set_language(code.into(), cx));
+                    let (current, offered) = self.model.read_with(cx, |m, _| {
+                        (
+                            m.language.clone().unwrap_or_else(|| "auto".into()),
+                            m.backend
+                                .as_ref()
+                                .map(|b| b.languages.clone())
+                                .unwrap_or_default(),
+                        )
+                    });
+                    // Only codes the connected engine advertised; nothing to
+                    // cycle means no live selection is on offer.
+                    let choices = recognition::language_choices(&offered);
+                    if !choices.is_empty() {
+                        let index = recognition::language_index(&choices, &current)
+                            .map_or(0, |i| {
+                                (i as isize + delta).rem_euclid(choices.len() as isize) as usize
+                            });
+                        let (code, label) = choices[index].clone();
+                        self.model.update(cx, |m, cx| m.set_language(code, cx));
+                        self.say(
+                            format!("Language: {label}. Applies from the next phrase."),
+                            cx,
+                        );
+                    }
+                    self.sync(cx);
+                } else if let Some(delta) = step(id, "recognizer.engine") {
+                    let (confirmed, offers, allowed) = self.model.read_with(cx, |m, _| {
+                        (
+                            m.backend.as_ref().and_then(|b| b.engine.clone()),
+                            m.backend
+                                .as_ref()
+                                .map(|b| b.engines.clone())
+                                .unwrap_or_default(),
+                            m.recognizer_change_allowed(),
+                        )
+                    });
+                    // Only engines the connected server listed are offered; a
+                    // single engine is a readout, not a choice.
+                    if allowed && offers.len() > 1 {
+                        let index = confirmed
+                            .as_ref()
+                            .and_then(|id| offers.iter().position(|offer| &offer.id == id))
+                            .map_or(0, |i| {
+                                (i as isize + delta).rem_euclid(offers.len() as isize) as usize
+                            });
+                        let offer = offers[index].clone();
+                        self.model
+                            .update(cx, |m, cx| m.set_engine(offer.id.clone(), cx));
+                        self.say(
+                            format!("Engine: {}. Applies to the next words.", offer.label),
+                            cx,
+                        );
+                    } else if !allowed {
+                        self.say(
+                            "Finish dictation and let its final words settle before changing the engine.",
+                            cx,
+                        );
+                    }
                     self.sync(cx);
                 } else if let Some(delta) = step(id, "insert") {
                     let current = self.model.read(cx).insertion_mode;
@@ -917,6 +998,11 @@ impl NativeSettings {
         if tab == Tab::Dictionaries {
             self.reload_entries(cx);
         }
+        // Profiles may have been added outside Settings (`ears profile add`,
+        // an agent editing profiles.toml); show the file as it is now.
+        if tab == Tab::Profiles {
+            self.model.update(cx, |m, cx| m.reload_profiles(cx));
+        }
         self.device.update(cx, |view, cx| {
             view.edit_snapshot(|s| s.state.active_page = page_id(tab).into(), cx)
         });
@@ -970,6 +1056,10 @@ impl NativeSettings {
                 self.stop_listening(cx);
                 self.say("Shortcut unchanged.", cx);
                 cx.stop_propagation();
+            } else if self.details != receiver::Details::Closed {
+                self.details = receiver::Details::Closed;
+                self.sync(cx);
+                cx.stop_propagation();
             } else if self.test.active {
                 self.toggle_test(cx);
                 cx.stop_propagation();
@@ -1003,6 +1093,9 @@ enum MicStep {
     To(usize),
 }
 const MIC_SETTLE: Duration = Duration::from_millis(900);
+/// How long the pointer must rest on a control before its help replaces the
+/// footer text (and before leaving restores the idle line).
+const HELP_DWELL: Duration = Duration::from_millis(400);
 
 /// The model fields the device shows, copied once per sync.
 struct ModelView {
@@ -1016,10 +1109,18 @@ struct ModelView {
     escape_cancels: bool,
     profiles: bool,
     language: String,
+    /// Recognizer engine requested in Settings; `backend.engine` is what the
+    /// server acknowledged.
+    requested_engine: Option<String>,
     insertion: InsertionMode,
     pause_ms: u32,
     threshold: f32,
     wake: Option<f32>,
+    wake_enabled: bool,
+    wake_configured: bool,
+    wake_phrases: Vec<String>,
+    reconfigure_allowed: bool,
+    backend: Option<ears::dictation::BackendInfo>,
     server: String,
     servers: usize,
     setup_mode: bool,
@@ -1040,10 +1141,21 @@ impl AppModel {
             escape_cancels: self.ui.dictation.escape_cancels,
             profiles: self.ui.dictation.profiles,
             language: self.language.clone().unwrap_or_else(|| "auto".into()),
+            requested_engine: self.requested_engine.clone(),
             insertion: self.insertion_mode,
             pause_ms: self.core.dictation.auto_pause.idle_ms,
             threshold: self.core.dictation.auto_pause.speech_threshold,
             wake: (wake.enabled && !wake.command.is_empty()).then(|| wake.threshold.unwrap_or(0.5)),
+            wake_enabled: wake.enabled,
+            wake_configured: ears::wake_settings::configured(wake),
+            wake_phrases: wake
+                .actions
+                .iter()
+                .filter(|(_, action)| **action != ears::dictation::wake::WakeAction::Ignore)
+                .map(|(phrase, _)| phrase.clone())
+                .collect(),
+            reconfigure_allowed: self.recognizer_change_allowed(),
+            backend: self.backend.clone(),
             server: self.ui.dictation.server.clone(),
             servers: self.core.dictation.servers.len(),
             setup_mode: self.setup_mode,
@@ -1071,7 +1183,7 @@ fn write_shortcuts(s: &mut Snapshot, hotkeys: &HotkeyConfig, listening: Option<B
         );
     }
 }
-fn write_settings(s: &mut Snapshot, model: &ModelView, server_choice: &str) {
+fn write_settings(s: &mut Snapshot, model: &ModelView) {
     let name = |items: &[(&str, &'static str)], key: &str| {
         items
             .iter()
@@ -1088,7 +1200,15 @@ fn write_settings(s: &mut Snapshot, model: &ModelView, server_choice: &str) {
         .find(|(m, _)| *m == model.insertion)
         .map_or("At cursor", |(_, n)| n);
     scene::text(s, "insert", insert);
-    scene::text(s, "language", name(&LANGUAGES, &model.language));
+    scene::text(
+        s,
+        "language",
+        recognition::language_text(
+            &model.language,
+            model.backend.as_ref().map_or(&[][..], |b| &b.languages[..]),
+            model.backend.as_ref().and_then(|b| b.language.as_deref()),
+        ),
+    );
     for (id, on) in [
         ("escape", model.escape_cancels),
         ("profiles", model.profiles),
@@ -1112,31 +1232,6 @@ fn write_settings(s: &mut Snapshot, model: &ModelView, server_choice: &str) {
         "wake",
         model.wake.map_or("Off".into(), |v| format!("{v:.2}")),
     );
-    for (id, on) in [("server", model.servers > 0)] {
-        scene::enable(s, &format!("{id}.prev"), on);
-        scene::enable(s, &format!("{id}.next"), on);
-    }
-    let server = if server_choice.is_empty() {
-        "Default"
-    } else {
-        server_choice
-    };
-    scene::text(s, "server", server);
-    let pending = server_choice != model.server;
-    let status = if pending {
-        "Not in use"
-    } else if model.setup_mode {
-        "Not started"
-    } else {
-        match model.connection {
-            ears::dictation::ConnectionState::Connected => "Connected",
-            ears::dictation::ConnectionState::Connecting => "Connecting",
-            ears::dictation::ConnectionState::Disconnected => "Offline",
-        }
-    };
-    scene::text(s, "connection", status);
-    scene::enable(s, "server.use", pending || model.setup_mode);
-    let _ = (model.preview, model.engine_running, &model.input_device);
 }
 
 impl Render for NativeSettings {

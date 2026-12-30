@@ -41,6 +41,8 @@ pub struct ParakeetUltraConfig {
 
 pub struct ParakeetUltraEngine {
     config: Arc<ParakeetUltraConfig>,
+    /// Command's file name, advertised as the model label.
+    label: Option<String>,
 }
 
 impl ParakeetUltraEngine {
@@ -67,8 +69,13 @@ impl ParakeetUltraEngine {
             "[parakeet-ultra] utterance engine via {:?}, timeout {} ms, max {} s",
             config.command, config.timeout_ms, config.max_utterance_secs
         );
+        let label = config
+            .command
+            .first()
+            .and_then(|program| super::engine::model_label(std::path::Path::new(program)));
         Ok(Self {
             config: Arc::new(config),
+            label,
         })
     }
 }
@@ -76,6 +83,10 @@ impl ParakeetUltraEngine {
 impl Engine for ParakeetUltraEngine {
     fn kind(&self) -> EngineKind {
         EngineKind::ParakeetUltra
+    }
+
+    fn label(&self) -> Option<String> {
+        self.label.clone()
     }
 
     fn allocate(&self, sink: SessionSink) -> Result<Option<Box<dyn EngineSession>>> {

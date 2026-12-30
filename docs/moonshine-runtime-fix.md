@@ -41,6 +41,14 @@ The browser package carries the patched runtime archive, manifest and licences.
 access. It never fetches or relabels the original v0.1.5 artifact. Existing callers
 still choose `runtimeBaseUrl`; no live site's assets are replaced automatically.
 
+Browser staging revision `0.1.5-ears.2` retains the `0.1.5-ears.1` archive and
+WASM, but pins the rewritten worker and loaders. Each recognition session has
+one worker and one model. Tiny gets 8192 pages (512 MiB), Small gets 12288
+(768 MiB). The original 65536-page maximum could prevent mobile startup.
+English Small failed to initialize at 512 MiB in Chromium; the larger limit
+is only for explicit Small sessions. The limits apply to WASM linear memory,
+not total browser use. Redeploy the complete staged tree under a new URL.
+
 The packaged WASM was built with Emscripten 4.0.8 and verified through real WASM
 inference and the eaRS browser `Recognizer`. No models or recordings are included.
 

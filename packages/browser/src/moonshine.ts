@@ -1,8 +1,22 @@
+import { AdaptiveGain } from "./gain";
 import { PcmResampler } from "./audio";
-import type { Emit, RecognitionAdapter, RecognitionOptions } from "./types";
+import { providerInterval } from "./capture-clock";
+import type { Emit, MoonshineLanguage, RecognitionAdapter, RecognitionOptions } from "./types";
 
-type MoonshineOptions = Extract<RecognitionOptions, { provider: "moonshine" }>;
-type Line = { id: string; text: string; isComplete: boolean };
+type MoonshineOptions = Extract<RecognitionOptions, { provider: "moonshine"; language: MoonshineLanguage }>;
+type Line = {
+	id: string;
+	text: string;
+	isComplete: boolean;
+	startTime?: number;
+	duration?: number;
+	words?: { text: string; start: number; end: number }[];
+};
+
+function lineInterval(line: Line) {
+	if (typeof line.startTime !== "number" || typeof line.duration !== "number") return;
+	return providerInterval(line.startTime, line.startTime + line.duration, "line");
+}
 type Listener = {
 	onLineStarted(event: { line: Line }): void;
 	onLineTextChanged(event: { line: Line }): void;
@@ -20,6 +34,7 @@ export interface MoonshineHost {
 	loadTranscriber(config: {
 		transcriberId: string;
 		modelArch: number;
+		options?: Record<string, string>;
 		source: { kind: "urls"; files: Record<string, string> };
 	}): Promise<void>;
 	createStream(
@@ -32,6 +47,7 @@ export interface MoonshineHost {
 	addAudio(streamId: string, audio: Float32Array, sampleRate: number): void;
 	queuedSeconds(streamId: string): number;
 	stop(streamId: string): Promise<void>;
+	closeStream?(streamId: string): Promise<void>;
 	close(): void;
 }
 export type MoonshineHostLoader = (base: string) => Promise<MoonshineHost>;
@@ -79,15 +95,56 @@ export async function loadMoonshineHost(
 	return new module.SttWorkerHost(base.href) as MoonshineHost;
 }
 
+export function loadModel(
+	host: MoonshineHost,
+	id: string,
+	base: string,
+	config: { small?: boolean; options?: Record<string, string> } = {},
+) {
+	const files = Object.fromEntries(
+		MODEL_FILES.map(file => [file, new URL(file, base).href]),
+	);
+	return host.loadTranscriber({
+		transcriberId: id,
+		modelArch: config.small ? 4 : 2,
+		...(config.options && { options: config.options }),
+		source: { kind: "urls", files },
+	});
+}
+
+export function listen(host: MoonshineHost, streamId: string, emit: Emit, offset = 0, prefix = "") {
+	const interval = (line: Line) => {
+		const value = lineInterval(line);
+		return value && { ...value, start: value.start + offset, end: value.end + offset };
+	};
+	const preview = ({ line }: { line: Line }) => {
+		if (!line.isComplete)
+			emit({ type: "preview", id: prefix + line.id, text: line.text, interval: interval(line) });
+	};
+	host.setListener(streamId, {
+		onLineStarted: preview,
+		onLineTextChanged: preview,
+		onLineCompleted: ({ line }) => emit({
+			type: "completed", id: prefix + line.id, text: line.text, interval: interval(line),
+			words: line.words?.map(({ text, start, end }) => ({
+				text, interval: providerInterval(start + offset, end + offset, "word"),
+			})),
+		}),
+		onError: ({ error }) => emit({ type: "error", message: error.message }),
+	});
+}
+
 export class MoonshineAdapter implements RecognitionAdapter {
 	private host?: MoonshineHost;
 	private closed = false;
+	private readonly gain?: AdaptiveGain;
 	private readonly resampler: PcmResampler;
 	constructor(
 		private options: MoonshineOptions,
 		private emit: Emit,
 		private loadHost: MoonshineHostLoader = loadMoonshineHost,
 	) {
+		if (options.adaptiveGain) this.gain = new AdaptiveGain();
 		this.resampler = new PcmResampler(options.sampleRate, 16000);
 	}
 	private assertOpen() {
@@ -105,31 +162,11 @@ export class MoonshineAdapter implements RecognitionAdapter {
 		const small = this.options.modelSize === "small";
 		const base = this.options.modelBaseUrl ??
 			(small ? MOONSHINE_SMALL_MODEL_BASES : MOONSHINE_MODEL_BASES)[this.options.language];
-		const files = Object.fromEntries(
-			MODEL_FILES.map((file) => [file, new URL(file, base).href]),
-		);
-		await host.loadTranscriber({
-			transcriberId: "ears",
-			modelArch: small ? 4 : 2,
-			source: { kind: "urls", files },
-		});
+		await loadModel(host, "ears", base, { small });
 		this.assertOpen();
 		await host.createStream("ears", "audio", { updateInterval: 0.3 });
 		this.assertOpen();
-		const preview = ({ line }: { line: Line }) => {
-			if (!this.closed && !line.isComplete)
-				this.emit({ type: "preview", id: line.id, text: line.text });
-		};
-		host.setListener("audio", {
-			onLineStarted: preview,
-			onLineTextChanged: preview,
-			onLineCompleted: ({ line }) => {
-				if (!this.closed)
-					this.emit({ type: "completed", id: line.id, text: line.text });
-			},
-			onError: ({ error }) =>
-				this.emit({ type: "error", message: error.message }),
-		});
+		listen(host, "audio", event => { if (!this.closed) this.emit(event); });
 		await host.start("audio");
 		this.assertOpen();
 	}
@@ -141,6 +178,7 @@ export class MoonshineAdapter implements RecognitionAdapter {
 				"Local recognition is falling behind; stopped rather than dropping audio",
 			);
 		const samples = this.resampler.feed(audio);
+		this.gain?.apply(samples);
 		if (samples.length) this.host.addAudio("audio", samples, 16000);
 	}
 	async finish() {
@@ -148,6 +186,7 @@ export class MoonshineAdapter implements RecognitionAdapter {
 		const host = this.host;
 		if (!host) throw new Error("Moonshine is not ready");
 		const tail = this.resampler.finish();
+		this.gain?.apply(tail);
 		if (tail.length) host.addAudio("audio", tail, 16000);
 		// Upstream stop forces a final pass and line completion before its RPC ack.
 		await host.stop("audio");

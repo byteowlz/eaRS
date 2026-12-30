@@ -42,8 +42,6 @@ setup_environment() {
     export DISPLAY=:0
     export PATH=/opt/cuda/bin:$PATH
     export CUDA_ROOT=/opt/cuda
-    export CUDARC_CUDA_VERSION=12060
-    export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     export WEBKIT_DISABLE_COMPOSITING_MODE=0
     export WEBKIT_ENABLE_MEDIA_STREAM=1
 }

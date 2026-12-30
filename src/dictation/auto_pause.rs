@@ -134,6 +134,20 @@ impl IdlePause {
             drain: None,
         })
     }
+    /// Drain bookkeeping for a push-to-talk release only: never due on silence.
+    fn release_only(drain_timeout_ms: u32) -> Self {
+        Self {
+            idle_samples: u64::MAX,
+            speech_threshold: 0.5,
+            drain_timeout: Duration::from_millis(u64::from(drain_timeout_ms)),
+            clock: 0,
+            last_voice: 0,
+            progress_clock: None,
+            generation: None,
+            next_request: 1,
+            drain: None,
+        }
+    }
     pub fn set_speech_threshold(&mut self, threshold: f32) -> Result<()> {
         validate_speech_threshold(threshold)?;
         self.speech_threshold = threshold;
@@ -219,8 +233,31 @@ impl IdlePause {
         });
         Ok(id)
     }
+    /// An explicit user stop (push-to-talk release): finalize without waiting for silence.
+    pub fn begin_release(&mut self, generation: u64, now: Instant) -> Result<u64> {
+        ensure!(self.drain.is_none(), "a finalization is already pending");
+        let id = self.next_request;
+        self.next_request = id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("auto-pause request ID exhausted"))?;
+        self.generation = Some(generation);
+        self.drain = Some(Drain {
+            id,
+            generation,
+            deadline: now + self.drain_timeout,
+            final_seen: false,
+            resume: false,
+        });
+        Ok(id)
+    }
     pub fn active(&self, generation: u64) -> bool {
         self.generation == Some(generation)
+    }
+    /// After speech in this capture: the scored clock of the last voiced frame
+    /// and the quiet samples (16 kHz) since. None before any speech.
+    pub fn quiet_after_voice(&self, generation: u64) -> Option<(u64, u64)> {
+        (self.active(generation) && self.last_voice > 0)
+            .then(|| (self.last_voice, self.clock.saturating_sub(self.last_voice)))
     }
     pub fn draining(&self) -> bool {
         self.drain.is_some()
@@ -275,8 +312,10 @@ impl IdlePause {
 pub(crate) struct AutoPause {
     pub control: IdlePause,
     pub buffer_limit: usize,
+    /// None: release-only finalization, with no speech detector and no silence pause.
     #[cfg(feature = "client-vad")]
-    scorer: super::client_vad::CaptureScorer,
+    scorer: Option<super::client_vad::CaptureScorer>,
+    pauses_on_silence: bool,
 }
 
 impl AutoPause {
@@ -302,25 +341,57 @@ impl AutoPause {
             Ok(Some(Self {
                 control,
                 buffer_limit: config.drain_timeout_ms as usize * 24 + 24_000,
-                scorer: super::client_vad::CaptureScorer::new(Box::new(vad.load_detector()?)),
+                scorer: Some(super::client_vad::CaptureScorer::new(Box::new(
+                    vad.load_detector()?,
+                ))),
+                pauses_on_silence: true,
             }))
         }
+    }
+    /// Ordered finalization for an explicit release when auto-pause is off: the same
+    /// drain/acknowledgement contract, but never a silence pause and no detector.
+    pub fn release_only(config: &AutoPauseConfig) -> Self {
+        let drain_timeout_ms = if (100..=60_000).contains(&config.drain_timeout_ms) {
+            config.drain_timeout_ms
+        } else {
+            AutoPauseConfig::default().drain_timeout_ms
+        };
+        Self {
+            control: IdlePause::release_only(drain_timeout_ms),
+            buffer_limit: drain_timeout_ms as usize * 24 + 24_000,
+            #[cfg(feature = "client-vad")]
+            scorer: None,
+            pauses_on_silence: false,
+        }
+    }
+    /// Whether this runtime pauses on silence (configured auto-pause).
+    pub fn pauses_on_silence(&self) -> bool {
+        self.pauses_on_silence
     }
     pub fn start(&mut self, generation: u64) {
         self.control.start(generation);
         #[cfg(feature = "client-vad")]
-        self.scorer.reset();
+        if let Some(scorer) = &mut self.scorer {
+            scorer.reset();
+        }
     }
     pub fn stop(&mut self) {
         self.control.stop();
         #[cfg(feature = "client-vad")]
-        self.scorer.reset();
+        if let Some(scorer) = &mut self.scorer {
+            scorer.reset();
+        }
     }
     pub fn observe(&mut self, pcm: &[f32]) -> Result<()> {
+        if !self.pauses_on_silence {
+            return Ok(());
+        }
         #[cfg(feature = "client-vad")]
         {
-            for frame in self.scorer.push(pcm)? {
-                self.control.observe(frame.probability)?;
+            if let Some(scorer) = &mut self.scorer {
+                for frame in scorer.push(pcm)? {
+                    self.control.observe(frame.probability)?;
+                }
             }
             Ok(())
         }
@@ -338,7 +409,8 @@ impl AutoPause {
         Self {
             control: IdlePause::new(&config).unwrap(),
             buffer_limit: config.drain_timeout_ms as usize * 24 + 24_000,
-            scorer: super::client_vad::CaptureScorer::new(scorer),
+            scorer: Some(super::client_vad::CaptureScorer::new(scorer)),
+            pauses_on_silence: true,
         }
     }
 }

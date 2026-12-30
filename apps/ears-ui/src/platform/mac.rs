@@ -205,6 +205,31 @@ pub fn position_preview(window: &Window, display: u32, x: f32, y: f32) -> bool {
     position_from_top(window, display, Some(x), y)
 }
 
+/// AppKit origin this replica belongs at: top-centred on its own display,
+/// computed from the live `NSScreen` rather than cached display bounds.
+/// `None` when the display or the native window cannot be read.
+pub fn preview_target_origin(window: &Window, display: u32) -> Option<(f32, f32)> {
+    let screen = screen_for(display)?.frame();
+    let frame = ns_window(window)?.frame();
+    Some(crate::recording_notch::centred_origin(
+        (screen.origin.x as f32, screen.origin.y as f32),
+        (screen.size.width as f32, screen.size.height as f32),
+        (frame.size.width as f32, frame.size.height as f32),
+    ))
+}
+
+/// Put a retained replica back where it belongs after a display topology
+/// change moved it. Returns false when the target cannot be determined, so
+/// the caller can rebuild instead of leaving it adrift.
+pub fn recentre_preview(window: &Window, display: u32) -> bool {
+    let (Some(ns), Some(target)) = (ns_window(window), preview_target_origin(window, display))
+    else {
+        return false;
+    };
+    ns.setFrameOrigin(NSPoint::new(target.0 as f64, target.1 as f64));
+    true
+}
+
 fn position_from_top(window: &Window, display: u32, x: Option<f32>, top: f32) -> bool {
     let (Some(screen), Some(ns)) = (screen_for(display), ns_window(window)) else {
         return false;

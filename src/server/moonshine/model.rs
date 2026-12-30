@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use moonshine_rs::ModelArch;
 use sha2::{Digest, Sha256};
 
 const VERSION: &str = "tiny-streaming-de/quantized_26_08_24";
@@ -113,6 +114,28 @@ fn download(path: &Path, name: &str, expected: &str) -> Result<()> {
     result
 }
 
+/// Use the actual streaming geometry, independent of the directory name,
+/// tokenizer language or a locally fine-tuned decoder's file hash.
+pub(super) fn architecture(dir: &Path) -> Result<ModelArch> {
+    #[derive(serde::Deserialize)]
+    struct Geometry {
+        encoder_dim: usize,
+        decoder_dim: usize,
+        depth: usize,
+    }
+    let path = dir.join("streaming_config.json");
+    let g: Geometry = serde_json::from_reader(File::open(&path)?)
+        .with_context(|| format!("reading Moonshine dimensions from {}", path.display()))?;
+    match (g.encoder_dim, g.decoder_dim, g.depth) {
+        (320, 320, 6) => Ok(ModelArch::TinyStreaming),
+        (620, 512, 10) => Ok(ModelArch::SmallStreaming),
+        dims => bail!(
+            "Unsupported Moonshine streaming dimensions {dims:?} in {}",
+            path.display()
+        ),
+    }
+}
+
 /// Validate only; never repair, quantize or download into an explicit path.
 fn validate_local(path: &Path) -> Result<()> {
     if !path.is_dir() {
@@ -125,7 +148,7 @@ fn validate_local(path: &Path) -> Result<()> {
         .collect();
     if !missing.is_empty() {
         bail!(
-            "Moonshine native model {} is missing {}. Supply a native Tiny Streaming ORT export bundle, not a PyTorch/LoRA directory. No base-model fallback was attempted.",
+            "Moonshine native model {} is missing {}. Supply a native Tiny or Small Streaming ORT export bundle, not a PyTorch/LoRA directory. No base-model fallback was attempted.",
             path.display(),
             missing.join(", ")
         );
@@ -146,6 +169,28 @@ fn validate_local(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_bundle_selection_checks_dimensions_and_rejects_unknown_shapes() {
+        let dir = std::env::temp_dir().join(format!("ears-geometry-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("streaming_config.json");
+        for (enc, dec, depth, expected) in [
+            (320, 320, 6, Some(ModelArch::TinyStreaming)),
+            (620, 512, 10, Some(ModelArch::SmallStreaming)),
+            (620, 320, 6, None),
+            (320, 320, 10, None),
+        ] {
+            let geometry = serde_json::json!({
+                "encoder_dim": enc, "decoder_dim": dec, "depth": depth,
+            });
+            fs::write(&file, geometry.to_string()).unwrap();
+            assert_eq!(architecture(&dir).ok(), expected);
+        }
+        fs::write(&file, "{}").unwrap();
+        assert!(architecture(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn explicit_missing_model_never_falls_back() {

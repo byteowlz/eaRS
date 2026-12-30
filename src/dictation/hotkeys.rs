@@ -556,6 +556,9 @@ impl Listener {
 }
 
 /// Start the listener thread.
+/// Delay between attempts to create the OS keyboard listener.
+const LISTENER_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub(crate) fn spawn_listener(
     mut config: HotkeyConfig,
     escape_cancels: bool,
@@ -575,25 +578,54 @@ pub(crate) fn spawn_listener(
                 shared.hotkey_mode(),
                 config.push_to_talk
             );
-            let callback_shared = shared.clone();
-            let result = listen_events(move |event| match event {
-                EventType::KeyPress(key) | EventType::KeyRelease(key) => {
-                    if !callback_shared.is_running() {
-                        return;
+            // A missing input permission is retried, not final: once the user
+            // grants it the listener starts without restarting dictation.
+            let mut reported = false;
+            loop {
+                let callback_shared = shared.clone();
+                let events = events.clone();
+                let recovered = reported.then(|| lifecycle.clone());
+                let result = listen_events(move |event| match event {
+                    EventType::KeyPress(key) | EventType::KeyRelease(key) => {
+                        if !callback_shared.is_running() {
+                            return;
+                        }
+                        if let Some(controller) = &recovered {
+                            controller.listener_recovered();
+                        }
+                        events.event(
+                            key,
+                            matches!(event, EventType::KeyPress(_)),
+                            &callback_shared,
+                        );
                     }
-                    events.event(
-                        key,
-                        matches!(event, EventType::KeyPress(_)),
-                        &callback_shared,
-                    );
+                    _ => {}
+                });
+                match result {
+                    Err(e) => {
+                        lifecycle.listener_failed(e.clone(), &shared);
+                        if !reported {
+                            reported = true;
+                            eprintln!("Hotkey listener error: {e}");
+                            shared.emit(super::DictationEvent::Error {
+                                message: format!(
+                                    "Keyboard shortcuts are unavailable: {e}. eaRS retries automatically."
+                                ),
+                            });
+                        }
+                        let retry_at = std::time::Instant::now() + LISTENER_RETRY;
+                        while shared.is_running() && std::time::Instant::now() < retry_at {
+                            thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        if !shared.is_running() {
+                            break;
+                        }
+                    }
+                    Ok(()) => {
+                        lifecycle.listener_failed("event loop stopped".into(), &shared);
+                        break;
+                    }
                 }
-                _ => {}
-            });
-            if let Err(e) = result {
-                eprintln!("Hotkey listener error: {:?}", e);
-                lifecycle.listener_failed(e, &shared);
-            } else {
-                lifecycle.listener_failed("event loop stopped".into(), &shared);
             }
         })
         .expect("failed to spawn hotkey listener thread");

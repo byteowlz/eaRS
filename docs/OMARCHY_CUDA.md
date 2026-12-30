@@ -19,10 +19,9 @@ Run the automated install script:
 This script will:
 1. Install CUDA toolkit (if needed)
 2. Install cmake (if needed)
-3. Install sentencepiece from AUR
-4. Detect your GPU and set appropriate CUDA architecture
-5. Build eaRS with CUDA support
-6. Install binaries to `/usr/local/bin/`
+3. Detect your GPU and set appropriate CUDA architecture
+4. Build eaRS with CUDA support
+5. Install binaries to `/usr/local/bin/`
 
 ## Manual Installation
 
@@ -33,9 +32,6 @@ If you prefer to install manually:
 ```bash
 # Install CUDA toolkit
 sudo pacman -S cuda cmake
-
-# Install sentencepiece from AUR
-yay -S sentencepiece
 ```
 
 ### 2. Set Environment Variables
@@ -43,7 +39,6 @@ yay -S sentencepiece
 ```bash
 export PATH=/opt/cuda/bin:$PATH
 export CUDA_ROOT=/opt/cuda
-export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
 
 # Optional: Set CUDA architecture for your GPU
 # RTX 40 series (Ada Lovelace):
@@ -89,12 +84,6 @@ This means your GPU architecture isn't compatible with the default settings. Set
 export CMAKE_CUDA_ARCHITECTURES=<your_compute_capability>
 ```
 
-### GCC 15 Compatibility Issues
-
-If you encounter compilation errors with sentencepiece, make sure you have:
-1. Installed sentencepiece from AUR: `yay -S sentencepiece`
-2. Set the environment variable: `export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1`
-
 ### Build Environment Persistence
 
 To make these environment variables permanent, add them to your `~/.bashrc` or `~/.zshrc`:
@@ -102,27 +91,7 @@ To make these environment variables permanent, add them to your `~/.bashrc` or `
 ```bash
 echo 'export PATH=/opt/cuda/bin:$PATH' >> ~/.bashrc
 echo 'export CUDA_ROOT=/opt/cuda' >> ~/.bashrc
-echo 'export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1' >> ~/.bashrc
 ```
-
-### "Unsupported cuda toolkit version" Error
-
-cudarc's build script recognizes a fixed list of CUDA toolkit versions, and each
-cudarc release only knows about toolkits that existed when it shipped. eaRS
-requires cudarc >= 0.19.9 (the first release supporting CUDA 13.3) and pins it to
-match candle-core's own `cudarc ^0.19` requirement, so a current toolkit is
-detected automatically.
-
-If you hit this error on a very new toolkit, upgrade cudarc rather than forcing an
-older ABI:
-
-```bash
-cargo update -p cudarc
-```
-
-As a last resort you can still pin the version cudarc should target with
-`CUDARC_CUDA_VERSION` (e.g. `13030` for CUDA 13.3), but note this selects the
-binding set compiled in, not a compatibility shim -- prefer letting it auto-detect.
 
 ## Usage
 

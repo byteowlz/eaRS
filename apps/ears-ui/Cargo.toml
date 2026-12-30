@@ -17,7 +17,9 @@ default = []
 experimental-overlays = []
 
 [dependencies]
-ears = { path = "../..", package = "eaRS", features = ["client-vad"] }
+# No server engines: eaRS's default parakeet-rs feature is server-only, and the
+# desktop release asserts ears-ui carries no local ASR (scripts/release/common.ts).
+ears = { path = "../..", package = "eaRS", default-features = false, features = ["client-vad", "speaker-fastdiar", "wake-models", "wake-native"] }
 motion-core = { path = "../../vendor/motion-core" }
 motion-render = { path = "../../vendor/motion-render" }
 device-scene = { path = "../../vendor/device/impls/device-rs/scene" }

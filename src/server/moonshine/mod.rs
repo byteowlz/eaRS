@@ -1,8 +1,9 @@
-//! Native Moonshine Tiny Streaming adapter. Public German base assets live in
+//! Native Moonshine Tiny and Small Streaming adapter. Public German base assets live in
 //! HF_HOME/moonshine; explicit local ORT bundles support private fine-tunes.
 //! Native tentative lines are revisable `Interim` snapshots. Only completed
 //! lines become append-only `Word` events, so dictation never types revisions.
 
+mod gain;
 mod model;
 #[cfg(test)]
 mod trace_tests;
@@ -13,39 +14,47 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use moonshine_rs::{ModelArch, Transcriber, TranscriberOptions, Transcript};
+use moonshine_rs::{Transcriber, TranscriberOptions, Transcript};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::engine::{Engine, EngineKind, EngineSession, queue_command};
+use super::engine::{Engine, EngineKind, EngineSession, model_label, queue_command};
 use super::{SessionSink, current_timestamp};
 use crate::{TranscriptionSink, WebSocketMessage, WordTimestamp};
 
 #[derive(Debug, Clone, Default)]
 pub struct MoonshineEngineConfig {
-    /// Native Tiny Streaming ORT bundle; None downloads the public German base.
+    /// Local Tiny or Small Streaming ORT bundle. None downloads German Tiny.
     pub model_dir: Option<PathBuf>,
+    pub adaptive_gain: bool,
 }
 
 pub struct MoonshineEngine {
     model: Arc<Transcriber>,
+    adaptive_gain: bool,
     semaphore: Arc<Semaphore>,
+    /// Loaded ORT bundle's directory name: tells a fine-tuned export apart
+    /// from the public base in `capabilities.engines`.
+    label: Option<String>,
 }
 
 impl MoonshineEngine {
     pub fn load(config: MoonshineEngineConfig) -> Result<Self> {
         let dir = model::resolve(config.model_dir.as_deref())?;
         let options = TranscriberOptions::new().with_ort_providers("cpu");
-        let model = Transcriber::from_files(&dir, ModelArch::TinyStreaming, Some(&options))
-            .with_context(|| format!("loading Moonshine Tiny Streaming from {}", dir.display()))?;
+        let arch = model::architecture(&dir)?;
+        let model = Transcriber::from_files(&dir, arch, Some(&options))
+            .with_context(|| format!("loading Moonshine {arch:?} from {}", dir.display()))?;
         eprintln!(
-            "[moonshine] native runtime {}, CPU, model {}",
+            "[moonshine] native runtime {}, CPU, {arch:?} model {}",
             moonshine_rs::get_version(),
             dir.display()
         );
         Ok(Self {
             model: Arc::new(model),
+            adaptive_gain: config.adaptive_gain,
             // Keep inference deterministic and bound native CPU/memory use.
             semaphore: Arc::new(Semaphore::new(1)),
+            label: model_label(&dir),
         })
     }
 }
@@ -53,6 +62,10 @@ impl MoonshineEngine {
 impl Engine for MoonshineEngine {
     fn kind(&self) -> EngineKind {
         EngineKind::Moonshine
+    }
+
+    fn label(&self) -> Option<String> {
+        self.label.clone()
     }
 
     fn allocate(&self, mut sink: SessionSink) -> Result<Option<Box<dyn EngineSession>>> {
@@ -69,24 +82,40 @@ impl Engine for MoonshineEngine {
                 }
                 sink.close();
             })?;
-        Ok(Some(Box::new(Session { tx })))
+        Ok(Some(Box::new(Session::new(tx, self.adaptive_gain))))
     }
 }
 
 enum Command {
     Audio(Vec<f32>),
-    Boundary,
+    Boundary { active: bool },
     Drain(u64),
     Stop,
 }
 
 struct Session {
     tx: Sender<Command>,
+    gain: Option<gain::AdaptiveGain>,
+}
+
+impl Session {
+    fn new(tx: Sender<Command>, adaptive_gain: bool) -> Self {
+        Self {
+            tx,
+            gain: adaptive_gain.then(gain::AdaptiveGain::new),
+        }
+    }
 }
 
 impl EngineSession for Session {
     fn engine(&self) -> EngineKind {
         EngineKind::Moonshine
+    }
+
+    fn prepare_audio(&mut self, pcm: &mut [f32]) {
+        if let Some(gain) = &mut self.gain {
+            gain.apply(pcm);
+        }
     }
 
     fn send_audio(&self, pcm: Vec<f32>) -> Result<()> {
@@ -104,10 +133,9 @@ impl EngineSession for Session {
     }
 
     fn send_speech_boundary(&self, active: bool) -> Result<bool> {
-        if active {
-            return Ok(false);
-        }
-        queue_command(&self.tx, Command::Boundary)?;
+        // Keep both edges behind accepted audio. A new onset emitted directly
+        // at ingress could overtake a previous close waiting on finalization.
+        queue_command(&self.tx, Command::Boundary { active })?;
         Ok(true)
     }
 
@@ -193,7 +221,12 @@ fn run_session(
     let mut received_audio = false;
     let mut stream = model.create_stream()?;
     loop {
-        match rx.recv() {
+        let command = rx.recv();
+        // The client left: stop instead of decoding queued audio (trx-tf91.2).
+        if sink.is_cancelled() {
+            return Ok(());
+        }
+        match command {
             Ok(Command::Audio(pcm)) => {
                 if pcm.is_empty() {
                     continue;
@@ -203,8 +236,8 @@ fn run_session(
                 output.absorb(stream.poll(false)?, false, offset, sink);
                 received_audio = true;
             }
-            Ok(Command::Boundary) => {
-                if received_audio {
+            Ok(Command::Boundary { active }) => {
+                if !active && received_audio {
                     output.absorb(stream.finalize()?, true, offset, sink);
                     stream = model.create_stream()?;
                     output.seen.clear();
@@ -212,7 +245,7 @@ fn run_session(
                     received_audio = false;
                 }
                 sink.handle_message(WebSocketMessage::Speech {
-                    active: false,
+                    active,
                     timestamp: current_timestamp(),
                 });
             }
@@ -263,9 +296,35 @@ mod tests {
     }
 
     #[test]
+    fn quiet_input_is_boosted_only_in_the_enabled_session_and_reaches_the_vad() {
+        use crate::server::vad::BoundaryVad;
+        let (tx, rx) = bounded(1);
+        let mut enabled = Session::new(tx.clone(), true);
+        let mut disabled = Session::new(tx.clone(), false);
+        let mut vad = BoundaryVad::new(true, 24_000, 300);
+        let packet: Vec<f32> = (0..1920)
+            .map(|i| if i < 960 { 0.0004 } else { 0.002 })
+            .collect();
+        for boundary in [None, Some(true)] {
+            let mut raw = packet.clone();
+            disabled.prepare_audio(&mut raw);
+            assert_eq!(raw, packet);
+            let mut pcm = packet.clone();
+            enabled.prepare_audio(&mut pcm);
+            assert_eq!(vad.observe(&pcm), boundary);
+            enabled.send_audio(pcm.clone()).unwrap();
+            assert!(matches!(rx.recv().unwrap(), Command::Audio(data) if data == pcm));
+        }
+        let mut next = Session::new(tx, true);
+        let mut quiet = vec![0.0004; 1920];
+        next.prepare_audio(&mut quiet);
+        assert_eq!(quiet, vec![0.0004; 1920]);
+    }
+
+    #[test]
     fn file_bursts_backpressure_without_dropping_audio_or_reordering_controls() {
         let (tx, rx) = bounded(2);
-        let session = Session { tx };
+        let session = Session::new(tx, false);
         let reader = std::thread::spawn(move || {
             for expected in 0..128 {
                 match rx.recv().unwrap() {
@@ -273,7 +332,10 @@ mod tests {
                     _ => panic!("control overtook queued audio"),
                 }
             }
-            assert!(matches!(rx.recv().unwrap(), Command::Boundary));
+            assert!(matches!(
+                rx.recv().unwrap(),
+                Command::Boundary { active: false }
+            ));
             assert!(matches!(rx.recv().unwrap(), Command::Stop));
         });
         for i in 0..128 {
@@ -285,9 +347,25 @@ mod tests {
     }
 
     #[test]
+    fn speech_onsets_cannot_overtake_a_queued_close() {
+        let (tx, rx) = bounded(5);
+        let session = Session::new(tx, false);
+        for active in [true, false, true, false] {
+            assert!(session.send_speech_boundary(active).unwrap());
+        }
+        session.request_drain(7).unwrap();
+        for expected in [true, false, true, false] {
+            assert!(
+                matches!(rx.recv().unwrap(), Command::Boundary { active } if active == expected)
+            );
+        }
+        assert!(matches!(rx.recv().unwrap(), Command::Drain(7)));
+    }
+
+    #[test]
     fn drain_uses_audio_fifo_and_survives_handle_disconnect() {
         let (tx, rx) = bounded(4);
-        let session = Session { tx };
+        let session = Session::new(tx, false);
         assert!(session.request_drain(0).is_err());
         assert!(rx.is_empty());
         session.send_audio(vec![0.1]).unwrap();
@@ -295,7 +373,10 @@ mod tests {
         session.request_drain(42).unwrap();
         drop(session);
         assert!(matches!(rx.recv().unwrap(), Command::Audio(pcm) if pcm == [0.1]));
-        assert!(matches!(rx.recv().unwrap(), Command::Boundary));
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Command::Boundary { active: false }
+        ));
         assert!(matches!(rx.recv().unwrap(), Command::Drain(42)));
         assert!(rx.recv().is_err());
     }
@@ -303,7 +384,7 @@ mod tests {
     #[test]
     fn drain_admission_failure_does_not_queue_a_barrier() {
         let (tx, rx) = bounded(1);
-        let session = Session { tx };
+        let session = Session::new(tx, false);
         session.send_audio(vec![0.1]).unwrap();
         assert!(session.request_drain(42).is_err());
         // Cleanup must not block behind the full worker queue.

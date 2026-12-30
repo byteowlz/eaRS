@@ -172,6 +172,115 @@ impl Default for ProfilesConfig {
     }
 }
 
+/// Ready-made starting points shown on the empty Profiles page and in the
+/// agent prompt: (profile, one-line description). Settings opens them in the
+/// editor for review; nothing is saved until the user saves.
+pub fn examples() -> Vec<(ContextProfile, &'static str)> {
+    let profile = |name: &str,
+                   priority: i32,
+                   bundle_id: &[&str],
+                   language: Option<&str>,
+                   insertion_mode: Option<InsertionMode>| ContextProfile {
+        name: name.into(),
+        priority,
+        matcher: ProfileMatch {
+            bundle_id: bundle_id.iter().map(|s| s.to_string()).collect(),
+            binary: Vec::new(),
+            window_title: None,
+        },
+        dictionaries: Vec::new(),
+        language: language.map(str::to_owned),
+        insertion_mode,
+    };
+    vec![
+        (
+            profile(
+                "code",
+                10,
+                &[
+                    "com.microsoft.VSCode",
+                    "dev.zed.Zed",
+                    "com.apple.Terminal",
+                    "com.mitchellh.ghostty",
+                ],
+                Some("en"),
+                Some(InsertionMode::InsertAtCursor),
+            ),
+            "VS Code, Zed, Terminal, Ghostty: English, typed at the cursor",
+        ),
+        (
+            profile(
+                "mail-de",
+                5,
+                &["com.apple.mail", "com.microsoft.Outlook"],
+                Some("de"),
+                None,
+            ),
+            "Mail and Outlook: German",
+        ),
+        (
+            profile(
+                "browser",
+                5,
+                &[
+                    "com.apple.Safari",
+                    "com.google.Chrome",
+                    "org.mozilla.firefox",
+                ],
+                None,
+                Some(InsertionMode::Clipboard),
+            ),
+            "Safari, Chrome, Firefox: collect text on the clipboard to paste",
+        ),
+    ]
+}
+
+/// Self-contained instructions for a coding agent to create profiles for the
+/// user, with the real file path. Shown by `ears profile prompt` and copied by
+/// Settings' "Copy agent prompt".
+pub fn agent_prompt(path: &std::path::Path) -> String {
+    let examples: String = examples()
+        .iter()
+        .map(|(p, about)| format!("  - {} (priority {}): {about}\n", p.name, p.priority))
+        .collect();
+    format!(
+        r#"You are setting up context profiles for eaRS, my dictation app. A profile changes
+dictation while a matching app or window is in front: its dictionaries, the
+recognition language and how text is inserted.
+
+File: {path}
+TOML; it is created if missing, and eaRS reloads it automatically when it changes.
+
+version = 1
+
+[[profiles]]
+name = "code"                 # unique
+priority = 10                 # highest matching profile wins; ties keep file order
+dictionaries = ["~/.config/ears/dictionaries/code.toml"]  # optional; replaces the global dictionaries while active
+language = "en"               # optional: e.g. "de", "en", "auto" (only engines with live language selection use it)
+insertion_mode = "insert_at_cursor"  # optional: insert_at_cursor | clipboard | send_as_prompt
+
+[profiles.match]              # every given criterion must match; list entries match any
+bundle_id = ["com.microsoft.VSCode"]  # macOS bundle identifiers
+binary = ["nvim"]                     # executable or application names
+window_title = '(?i)\.rs\b'         # regex on the focused window title; use '...' literal strings
+
+Prefer the CLI to hand edits:
+  ears profile list
+  ears profile add NAME --priority 10 --bundle-id ID --binary NAME --window-title REGEX --dictionary PATH --language de --insertion-mode clipboard
+  ears profile show NAME
+  ears profile remove NAME
+  ears profile test --delay 5   # then focus the app: prints its bundle id/binary and the profile that matches
+
+Starting points:
+{examples}
+First ask me which apps I dictate into and what should change there. Then create
+the profiles, and verify each one with `ears profile test` while that app is in front.
+"#,
+        path = path.display()
+    )
+}
+
 /// Path of the profiles file (`$XDG_CONFIG_HOME/ears/profiles.toml`).
 pub fn profiles_path() -> PathBuf {
     let config_dir = crate::paths::config_dir();
@@ -394,6 +503,34 @@ fn stamp_of(path: &std::path::Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn examples_are_valid_profiles_and_the_agent_prompt_is_self_contained() {
+        let config = ProfilesConfig {
+            version: 1,
+            profiles: examples().into_iter().map(|(p, _)| p).collect(),
+        };
+        config.validate().unwrap();
+        assert!(config.profiles.iter().all(|p| !p.matcher.is_empty()));
+        // The prompt's TOML sample parses into a valid profile set.
+        let prompt = agent_prompt(std::path::Path::new("/tmp/ears/profiles.toml"));
+        assert!(prompt.contains("/tmp/ears/profiles.toml"));
+        let sample: String = prompt
+            .lines()
+            .skip_while(|l| *l != "version = 1")
+            .take_while(|l| !l.starts_with("Prefer the CLI"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let parsed: ProfilesConfig = toml::from_str(&sample).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.profiles[0].name, "code");
+        for command in ["ears profile add", "ears profile test", "ears profile list"] {
+            assert!(prompt.contains(command), "{command}");
+        }
+        for (example, _) in examples() {
+            assert!(prompt.contains(&example.name));
+        }
+    }
 
     fn app(bundle: &str, binary: &str, title: &str) -> FrontmostApp {
         FrontmostApp {

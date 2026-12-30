@@ -2,18 +2,19 @@
 
 # eaRS
 
-`eaRS` is a Rust-based streaming speech-to-text stack built on Kyutai's models. The tool is now delivered as a single CLI with three responsibilities:
+`eaRS` is a Rust-based streaming speech-to-text stack. Its server runs multilingual Nemotron (parakeet-rs, the default), Parakeet-TDT 0.6B v3 (multilingual, automatic language) or Moonshine Tiny or Small Streaming, plus optional transcribe.cpp GGUF models. The tool is delivered as a single CLI with three responsibilities:
 
-- **Server management**: `ears server start|stop` launches and controls the inference backend.
+- **Server management**: `ears server start|stop` launches and controls the inference backend. [Optional paired/open HTTPS management](docs/server-management.md) adds client pairing, revocation and status; model reload and native pairing UI remain separate.
 - **Client capture**: Running `ears` without subcommands streams microphone audio to the server and prints live transcripts.
 - **Dictation**: `ears dictation start|stop` enables system-wide dictation with hotkey control, dictionary replacements, and transcript history.
 - **Companion UI**: `ears-ui` (see `apps/ears-ui`) is an optional native desktop app (GPUI) with a floating dictation island, tray icon and settings for dictionaries, context profiles and overlay preferences. [Optional word/subtitle/pointer previews](docs/overlay-presentation.md) retain the current pill and defaults.
 
 ## Browser recognition
 
-[`@byteowlz/ears-browser`](packages/browser/README.md) provides standalone
-English/German Moonshine CPU/WASM recognition and an explicit eaRS WebSocket
-adapter. Callers own capture and UI; browser-local mode needs no speech server.
+[`@byteowlz/ears-browser`](packages/browser/README.md) runs local streaming
+recognition with Moonshine for English and German or [TinyASR](packages/browser/README.md#local-tinyasr-streaming)
+for eight languages. Both use CPU/WebAssembly. An explicit eaRS WebSocket
+adapter is also available. Callers own capture and UI.
 See the [runtime compatibility and browser proof](docs/browser-recognition.md).
 
 ## Installation
@@ -49,7 +50,7 @@ just install-ears
 # Or use presets for specific configurations:
 just install-ears-metal         # macOS with Metal acceleration (Apple Silicon)
 just install-ears-cuda          # Linux/Windows with NVIDIA GPU (CUDA)
-just install-ears-default       # CPU only, no acceleration
+just install-ears-default       # CPU only (parakeet-rs Nemotron)
 
 # Install with custom feature combinations
 just install-ears-features "apple,parakeet-rs,hooks"
@@ -57,7 +58,7 @@ just install-ears-features "apple,parakeet-rs,hooks"
 
 The `just install-ears` command will:
 
-1. Check and install system dependencies (sentencepiece on Linux)
+1. Check system dependencies (Opus, plus Homebrew build tools on macOS)
 2. Detect your hardware (GPU type, Wayland session, etc.)
 3. Set appropriate environment variables (CUDA paths, Wayland compat, etc.)
 4. Let you choose which features to enable
@@ -67,13 +68,16 @@ The `just install-ears` command will:
 
 | Feature    | Description                                            |
 | ---------- | ------------------------------------------------------ |
-| `nvidia`   | CUDA acceleration for NVIDIA GPUs                      |
-| `apple`    | Metal/CoreML acceleration for Apple Silicon            |
-| `amd`      | ROCm acceleration for AMD GPUs                         |
-| `directml` | DirectML acceleration for Windows                      |
-| `parakeet-rs` | Enable Nemotron cache-aware streaming through parakeet-rs |
-| `moonshine` | Optional native CPU Moonshine Tiny Streaming, including local fine-tuned ORT exports |
-| `transcribe-cpp` | Enable ggml GGUF streaming models via transcribe.cpp (built from source, needs cmake; `apple`/`nvidia` add Metal/CUDA compute) |
+| `nvidia`   | CUDA for engines with a GPU backend (parakeet-rs, transcribe-cpp) |
+| `apple`    | Metal for transcribe-cpp                               |
+| `amd`      | Reserved (no effect yet)                               |
+| `directml` | Reserved (no effect yet)                               |
+| `parakeet-rs` | Nemotron cache-aware streaming through parakeet-rs (default feature; ONNX Runtime is loaded at runtime) |
+| `parakeet-tdt` | Parakeet-TDT 0.6B v3 utterance engine through parakeet-rs (default feature; same ONNX Runtime, no extra dependencies) |
+| `moonshine` | Optional native CPU Moonshine Tiny or Small Streaming, including local fine-tuned ORT exports |
+| `earlybird` | [Predictive English previews](#earlybird-optional) with a pinned CPU worker on Unix |
+| `cohere-redux` | Experimental local Cohere Nano Redux backend on Unix; [setup](docs/cohere-redux.md) |
+| `transcribe-cpp` | Enable ggml GGUF models via transcribe.cpp 0.6.0 (streaming models, plus offline ones such as Cohere Transcribe 2; built from source, needs cmake; `apple`/`nvidia` add Metal/CUDA compute) |
 | `hooks`       | Enable shell command hooks for dictation state changes    |
 
 ### Manual Installation
@@ -81,44 +85,28 @@ The `just install-ears` command will:
 If you prefer not to use just:
 
 ```bash
-cargo install --locked --path .                               # CPU only
-cargo install --locked --path . --features apple              # Apple Silicon
-cargo install --locked --path . --features nvidia             # NVIDIA GPU
-cargo install --locked --path . --features parakeet-rs        # Nemotron streaming
-cargo install --locked --path . --features apple,parakeet-rs  # Kyutai Metal + Nemotron
-cargo install --locked --path . --features apple,transcribe-cpp # Kyutai Metal + transcribe.cpp (GGUF, Metal)
+cargo install --locked --path .                               # Nemotron (parakeet-rs), CPU
+cargo install --locked --path . --features nvidia             # Nemotron with CUDA
+cargo install --locked --path . --features moonshine          # Nemotron + Moonshine
+cargo install --locked --path . --features apple,transcribe-cpp # Nemotron + transcribe.cpp (GGUF, Metal)
+cargo install --locked --path . --no-default-features --features moonshine # Moonshine only
 ```
+
+`parakeet-rs` is a default feature so a plain build has a working server engine.
+A build without any engine (`--no-default-features`, as used by the desktop
+client release) still provides the client, dictation and UI, but `ears server`
+refuses to start with "this build has no ASR engine".
 
 ## System Dependencies
 
 ### Linux
 
-On Linux, eaRS uses the system `sentencepiece` library to avoid protobuf conflicts with ONNX Runtime.
-
-**Ubuntu/Debian:**
-
-```bash
-sudo apt-get update
-sudo apt-get install -y libsentencepiece-dev sentencepiece
-```
-
-**Fedora/RHEL:**
-
-```bash
-sudo dnf install -y sentencepiece-devel
-```
-
-**Arch Linux:**
-
-```bash
-sudo pacman -S sentencepiece
-```
-
-> **Note:** The `just install-*` commands automatically check for and install sentencepiece.
+eaRS links the system Opus library through `kaudio`: install `libopus-dev`
+(Debian/Ubuntu), `opus-devel` (Fedora) or `opus` (Arch) plus `pkg-config`.
 
 ### macOS
 
-On macOS, `sentencepiece` is compiled from source and statically linked during the build process. eaRS also depends on Opus through `kaudio`; install the system Opus package so `audiopus_sys` does not fall back to its bundled CMake build:
+On macOS, eaRS depends on Opus through `kaudio`; install the system Opus package so `audiopus_sys` does not fall back to its bundled CMake build:
 
 ```bash
 brew install pkg-config opus cmake
@@ -128,7 +116,7 @@ If you see an `audiopus_sys` error mentioning `Compatibility with CMake < 3.5 ha
 
 ### Windows
 
-On Windows, `sentencepiece` is compiled from source and statically linked during the build process. No manual installation required.
+No manual installation is required on Windows.
 
 ## Wayland/Linux Keyboard Emulation
 
@@ -232,6 +220,21 @@ The `src/virtual_keyboard.rs` module provides a cross-platform abstraction:
 - **Linux**: Uses uinput directly (works on Wayland and X11)
 - **macOS/Windows**: Falls back to enigo library
 
+## Context profiles
+
+Profiles change dictation per app: dictionaries, recognition language and how
+text is inserted. They live in `~/.config/ears/profiles.toml` (hot-reloaded)
+and can be edited in Settings, by hand, or with the CLI:
+
+```bash
+ears profile list | show NAME | add NAME --bundle-id ID ... | remove NAME
+ears profile test --delay 5   # frontmost app and the profile it matches
+ears profile prompt           # instructions a coding agent can follow to create profiles
+```
+
+All Settings choices are plain TOML too: `config.toml` (servers, shortcuts,
+wake, auto-pause, dictionaries) and `ui.toml` (overlay, insert mode, language).
+
 ## Build
 
 For development builds:
@@ -281,9 +284,9 @@ All binaries are emitted into `./target/release/`.
 
 # 4. (Optional) Add speech-specific replacements
 ./target/release/ears dictionary add \
-  --replacement "Kyutai" \
-  --phrase "cute eye" \
-  --phrase "q tie"
+  --replacement "Nemotron" \
+  --phrase "nemo tron" \
+  --phrase "nemo trap"
 ```
 
 Press `Ctrl+C` in the client to stop streaming. When you are done with the backend:
@@ -299,25 +302,27 @@ If the local server is not running, `ears` will start it automatically before co
 ```bash
 ears server start \
     [--bind 0.0.0.0:8765] \
-    [--engine kyutai|parakeet-rs|transcribe-cpp] \
-    [--hf-repo kyutai/stt-1b-en_fr-candle] \
+    [--engine parakeet-rs|parakeet-tdt|moonshine|transcribe-cpp|earlybird] \
     [--parakeet-rs-model /path/to/nemotron-model] \
     [--parakeet-rs-lang auto|en|de|es|ja] \
+    [--parakeet-tdt-model /path/to/tdt-onnx] [--parakeet-tdt-interim-ms 1000] \
+    [--parakeet-tdt-instances 1] [--parakeet-tdt-threads 0] \
     [--transcribe-cpp-model /path/to/model.gguf] \
     [--transcribe-cpp-lang auto|en|de|...] \
-    [--with-kyutai] [--cpu] [--timestamps] [--vad]
+    [--cpu] [--timestamps] [--vad]
 
 # Restart accepts the same arguments as start.
 ears server restart --engine parakeet-rs --parakeet-rs-lang de
 ```
 
 - `--bind`: Override the default bind address (`0.0.0.0:<port-from-config>`).
-- `--engine`: Choose the default engine (`kyutai`, or `parakeet-rs` / `transcribe-cpp` when compiled with their features). The server refuses to start if the default engine cannot be loaded instead of silently serving another one. The legacy prkt-based `parakeet` engine and `parakeet-*` acceleration features have been removed; for Nemotron use `parakeet-rs` with `apple` or `nvidia` as needed.
-- `--with-kyutai`: Also load Kyutai when another engine is the default, so clients can switch to it with `setengine`. Without it a `parakeet-rs` server neither downloads nor loads Kyutai (about 2.6 GB RSS instead of ~5 GB).
-- `--hf-repo`: Choose a different Kyutai Speech repository.
+- `--engine`: Choose the default engine. Builds with the `parakeet-rs` feature default to multilingual Nemotron (`parakeet-rs`, language `auto`), caching the public model on first start when no `[parakeet_rs].model_dir` is set; builds without it default to `moonshine`, and a build with neither refuses to start a server. `transcribe-cpp` / `moonshine` need their features. Kyutai has been removed: `--engine kyutai`, `--hf-repo` and `--with-kyutai` are rejected, and old `[storage]` / `[model]` config tables are ignored with a warning. The server refuses to start if the default engine cannot be loaded instead of silently serving another one. The legacy prkt-based `parakeet` engine and `parakeet-*` acceleration features have been removed; for Nemotron use `parakeet-rs` (with `nvidia` for CUDA).
 - `--parakeet-rs-model`: Override `[parakeet_rs].model_dir`. parakeet-rs loads ONNX Runtime >= 1.24 at runtime: set `ORT_DYLIB_PATH`, or the server looks next to the `ears` binary, its sibling `lib/`, `/opt/homebrew/lib`, `/usr/local/lib` and the usual Linux library directories (`brew install onnxruntime` / `pacman -S onnxruntime`).
-- `--parakeet-rs-lang`: Override `[parakeet_rs].language`; a dictation client `--lang` command overrides it per session.
-- `--transcribe-cpp-model`: Streaming-capable transcribe.cpp GGUF model (overrides `[transcribe_cpp].model_path`). Accepts either an existing `.gguf` path or a known model slug, which is auto-downloaded from the `handy-computer` Hugging Face org into the shared HF cache on first use. Append `@QUANT` (e.g. `nemotron-3.5-asr-streaming-0.6b@Q5_K_M`) to pick a non-default quant. One session at a time: the model's compute lease is held per active stream.
+- `--parakeet-rs-lang`: Override `[parakeet_rs].language` (default `auto`); a dictation client `setlanguage` overrides it per session. The server advertises the codes it accepts in `capabilities.languages`, and Settings offers a Language field only when it does.
+- `--parakeet-tdt-model`: Parakeet-TDT directory (overrides `[parakeet_tdt].model_dir`) with `encoder-model.onnx` (+ `.data`, or the int8 variant), `decoder_joint-model.onnx` and `vocab.txt`. Setting it also loads the engine next to the default one. With `--engine parakeet-tdt` and no directory, the pinned fp32 export `istupakov/parakeet-tdt-0.6b-v3-onnx@8f23f0c0` (about 2.5 GB, CC-BY-4.0, of `nvidia/parakeet-tdt-0.6b-v3`) downloads into the HF cache with SHA-256 checks. See [Parakeet-TDT v3](#parakeet-tdt-v3) below.
+- `--parakeet-tdt-interim-ms`: Audio between revisable interim re-decodes of the current utterance (default 1000; `0` turns interims off).
+- `--parakeet-tdt-instances` / `--parakeet-tdt-threads`: Model copies that decode at the same time (default 1) and ONNX Runtime threads per copy (default 0 = 4). Sessions are still bounded by `--max-sessions`.
+- `--transcribe-cpp-model`: transcribe.cpp GGUF model (overrides `[transcribe_cpp].model_path`). Streaming models show interim text; models without a streaming path (e.g. `cohere-transcribe-2.0-nano`, 14 languages) are decoded once per utterance, so their text appears at each pause, drain or stop, with no interim preview. Accepts either an existing `.gguf` path or a known model slug, which is auto-downloaded from the `handy-computer` Hugging Face org into the shared HF cache on first use. Append `@QUANT` (e.g. `nemotron-3.5-asr-streaming-0.6b@Q5_K_M`) to pick a non-default quant. One session at a time: the model's compute lease is held per active stream.
 
 Browse and pre-download models (requires the `transcribe-cpp` feature):
 
@@ -331,13 +336,38 @@ ears models refresh              # update the local catalog to the latest list
 
 `models pull` prints the cached `.gguf` path to stdout (so `--transcribe-cpp-model "$(ears models pull ...)"` works) and falls back to a numbered prompt when `fzf` is not installed.
 
-The catalog is data, not code: `src/server/catalog.json` is baked into the binary (so `models list` works offline) and generated from the `handy-computer` Hugging Face org by `scripts/gen_catalog.py`. A weekly GitHub Action regenerates it and opens a PR, so newly published streaming models get picked up automatically. `ears models refresh` fetches the maintained catalog into the platform config dir (`~/.config/ears/models.json` on Linux, `~/Library/Application Support/ears/models.json` on macOS), which then overrides the baked copy — so you get new models without reinstalling. Set `EARS_CATALOG_URL` to point at a different source. Any `handy-computer/*-gguf` slug also works directly via `--transcribe-cpp-model`, listed or not.
+The catalog is data, not code: `src/server/catalog.json` is baked into the binary (so `models list` works offline) and generated from the `handy-computer` Hugging Face org by `scripts/gen_catalog.py`. A weekly GitHub Action regenerates it and opens a PR, so newly published streaming models get picked up automatically; offline models are admitted only through the script's curated list (currently Cohere Transcribe 2 and 2 Nano). `ears models refresh` fetches the maintained catalog into the platform config dir (`~/.config/ears/models.json` on Linux, `~/Library/Application Support/ears/models.json` on macOS), which then overrides the baked copy — so you get new models without reinstalling. Set `EARS_CATALOG_URL` to point at a different source. Any `handy-computer/*-gguf` slug also works directly via `--transcribe-cpp-model`, listed or not.
 - `--transcribe-cpp-lang`: Override `[transcribe_cpp].language` for multilingual GGUF models.
-- `--cpu`: Force Kyutai CPU execution (otherwise CUDA/Metal is used when available).
+- `--cpu`: Force parakeet-rs (Nemotron and Parakeet-TDT) CPU execution (otherwise its GPU execution provider is used when available).
 - `--timestamps`: Include word timestamps in the server stream.
-- `--vad`: Enable Kyutai voice-activity detection.
+- `--vad`: Reported in `status`; speech boundaries come from the engine-agnostic ingress VAD for every engine.
 
 The server writes a PID file to `$XDG_STATE_HOME/ears/server.pid` (or `~/.local/state/ears/server.pid`). `ears server stop` stops the local server and associated local dictation. `ears server restart` keeps dictation alive so it reconnects to the new server automatically.
+
+## Parakeet-TDT v3
+
+`--engine parakeet-tdt` serves NVIDIA Parakeet-TDT 0.6B v3 (25 European languages, CC-BY-4.0) on CPU through ONNX Runtime. The model detects the language itself, so the engine advertises no language list and rejects `setlanguage`.
+
+TDT is not a cache-aware streaming model, so the engine decodes whole utterances:
+
+- **Words arrive per utterance**, at the server's speech boundary (a pause of `--boundary-vad-hangover-ms`, default 300 ms), at a drain or stop, or after 600 ms of silence when the client turned the boundary VAD off. Expect phrase-level insertion, like Moonshine, not Nemotron's word-by-word typing.
+- **Interims**: while you speak, the current utterance is re-decoded every `interim_interval_ms` of audio and sent as a revisable `interim` (committed text plus the tentative utterance). Interims are skipped while a model copy is busy or the session is behind, and take at most a third of the wall time.
+- **Left context**: each decode starts with up to `left_context_secs` (4 s) of the audio before the utterance; only words after it are used, so a short pause does not cut the model's context.
+- **Long speech without pauses**: after `max_utterance_secs` (20 s) the words that end well before the buffer end are committed, so decode time stays bounded.
+- Ordered `drain` works as for Nemotron: the terminal `final` holds the whole session, then `drained`.
+
+On German FLEURS through the eaRS server it scores 6.1 % WER (offline Parakeet-TDT v3: 5.1 %, Nemotron: 11.0 %). On an M2 Ultra CPU one model copy (about 5.5 GB RAM) served 4 real-time streams without errors. Interims cost about 2.6x the CPU of the finals; for many streams raise `--parakeet-tdt-interim-ms` or set it to 0, or add model copies with `--parakeet-tdt-instances`.
+
+```toml
+[parakeet_tdt]
+# model_dir = "~/Models/parakeet-tdt-0.6b-v3-onnx"   # unset: pinned export in the HF cache
+interim_interval_ms = 1000
+instances = 1            # model copies decoding at the same time
+threads = 0              # ORT intra-op threads per copy (0 = 4)
+max_utterance_secs = 20.0
+endpoint_silence_ms = 600
+left_context_secs = 4.0  # committed audio decoded before each utterance
+```
 
 ## Native Moonshine (optional)
 
@@ -352,7 +382,7 @@ just install-ears-features "apple,parakeet-rs,transcribe-cpp,hooks,moonshine" # 
 # Public German Tiny base: downloads once, then reuses the HF cache root.
 ears server run --engine moonshine
 
-# Your private fine-tune: no download, upload or silent base-model fallback.
+# Local Tiny or Small Streaming bundle, including private fine-tunes.
 ears server run --engine moonshine --moonshine-model /path/to/native-export
 
 # In another terminal (file transcription or ordinary microphone dictation):
@@ -362,13 +392,47 @@ ears dictation start --server ws://127.0.0.1:8765 --engine moonshine
 
 `--moonshine-model` overrides `[moonshine].model_dir` in `config.toml`. With neither set, the official German Tiny `quantized_26_08_24` runtime assets download from `download.moonshine.ai` into `$HF_HOME/moonshine/` (default `~/.cache/huggingface/moonshine/`), with pinned SHA-256 checks. These are **native ORT assets**, not the PyTorch checkpoint on HF; they are not presented as an HF Hub snapshot. `HF_HUB_OFFLINE=1` requires a complete verified cache.
 
-A local fine-tune must be a **Tiny Streaming native export bundle** containing `adapter.ort`, `cross_kv.ort`, `decoder_kv.ort`, `encoder.ort`, `frontend.model.ort`, `frontend.weights.ort`, `streaming_config.json`, and `tokenizer.bin`. A Transformers checkpoint or LoRA adapter directory cannot be loaded directly: export/merge it first. Existing private ORT bundles are supported without copying them into the public cache. Keep private weights outside git; all model-file symlink targets must be available on the machine running the server.
+A local model must be a **Tiny or Small Streaming native export bundle** containing `adapter.ort`, `cross_kv.ort`, `decoder_kv.ort`, `encoder.ort`, `frontend.model.ort`, `frontend.weights.ort`, `streaming_config.json`, and `tokenizer.bin`. A Transformers checkpoint or LoRA adapter directory cannot be loaded directly: export/merge it first. Existing private ORT bundles are supported without copying them into the public cache. Keep private weights outside git; all model-file symlink targets must be available on the machine running the server.
+
+For quiet recordings, try `--moonshine-adaptive-gain` with `ears server run` or `ears-server`. The option is off by default. It boosts modulated low-level audio before speech detection and decoding. The server reads the local model size from `streaming_config.json` and rejects unknown dimensions.
 
 The native model processes audio incrementally and emits revisable `Interim` previews. For safe keyboard insertion, only finalized lines become `Word` events: **expect phrase-level insertion, not Nemotron-style word-by-word typing**. One client session at a time; CPU execution; language is fixed by the model, not a session `--lang` prompt. This export has line-level timing, not exact per-word alignment. This is an opt-in trial, not a claim that fine-tune quality or no-speech regressions are resolved.
 
 Repeated partial agreement still permits later word revisions; it is not a safe commit signal.
 
 The [vendored `moonshine-rs` runtime](docs/moonshine-runtime-fix.md) includes the final-audio repair; pinned native build dependencies download once when not cached. Apple Silicon uses static libraries. On Linux, `just install-all` and `just install-ears-features` copy the SDK shared libraries beside the installed binaries; a manual `cargo install` also needs `bash scripts/install-moonshine-runtime.sh` (optional arguments: binary directory, Cargo target directory). Windows and Intel Mac native deployment are not yet qualified.
+
+## Earlybird (optional)
+
+[Earlybird 29M](https://huggingface.co/sahilmahendrakar/Earlybird-29M)
+is an English-only Moonshine fine-tune with a custom 4-bit checkpoint.
+The Rust server keeps one Python CPU worker warm on a private Unix socket
+pair. The 16.8 MB weights expand in memory, and the Python runtime needs
+additional space. It serves one session at a time. Defaults are unchanged.
+
+Use a new private directory and install [uv](https://docs.astral.sh/uv/)
+and curl. The setup script downloads the runtime and a pinned revision
+of the public model. The server verifies the decoder and model files
+before loading them offline. This build requires explicit engine selection.
+
+```sh
+cargo build --locked --release --no-default-features --features earlybird --bin ears-server
+root="$HOME/.local/share/ears/earlybird-29m"
+bash scripts/setup-earlybird.sh "$root"
+export EARS_EARLYBIRD_PYTHON="$root/venv/bin/python"
+export EARS_EARLYBIRD_MODEL="$root/model"
+target/release/ears-server --engine earlybird --max-sessions 1 --bind 127.0.0.1:8765
+```
+
+The worker processes 80 ms blocks, with future-word guesses disabled.
+Treat every interim as replaceable. Earlybird may revise even a confident
+word and can add words on short commands. The server commits words at
+speech boundaries, after 30 seconds of continuous audio, or on drain or
+stop. Word timestamps indicate the start of the segment. An ordered drain
+flushes the last fragment and sends the cumulative final transcript before
+the matching acknowledgement. A cancelled connection discards its pending
+audio. Command clients should wait for that final transcript and matching
+acknowledgement before acting.
 
 ## Client options
 
@@ -399,8 +463,8 @@ Dictionary entries map multiple observed phrases to one canonical replacement:
 version = 1
 
 [[entries]]
-replace = "Kyutai"
-phrases = ["cute eye", "q tie", "kyu tai"]
+replace = "Nemotron"
+phrases = ["nemo tron", "nemo trap", "nehmo tron"]
 
 [[entries]]
 replace = "byteowlz"
@@ -443,7 +507,7 @@ Unchanged live words omit the `replaced` field by default:
 
 ```json
 {"ts":1782720576,"type":"word","raw":"and","changed":false}
-{"ts":1782720576,"type":"word","raw":"cute eye","replaced":"Kyutai","changed":true}
+{"ts":1782720576,"type":"word","raw":"nemo tron","replaced":"Nemotron","changed":true}
 ```
 
 Buffers flush every few seconds, after enough events, on disconnect, and on shutdown. This avoids writing to disk for every live word while keeping recent dictation persisted.
@@ -458,6 +522,13 @@ independent, and a held push-to-talk key is never cut. Default: off.
 Tune `speech_threshold` (default `0.5`) in config.toml or Settings → Dictation →
 Auto-pause; higher rejects more noise but may miss quiet speech.
 See [configuration, protocol and qualification limits](docs/auto-pause.md).
+
+## Wake speaker annotations (opt-in)
+
+Desktop builds include CPU speaker recognition for local experiments. `ears speaker`
+provides explicit enrollment, configuration previews, WAV probes and recent wake
+annotations without a separate voqx installation. It does not filter audio or
+restrict who can trigger existing wake actions. See [setup and qualification limits](docs/wake-speaker.md).
 
 ## Audio history (opt-in)
 
@@ -502,8 +573,8 @@ $XDG_CONFIG_HOME/ears/config.toml
 
 Key sections:
 
-- `[storage]`: Override model cache directories and reference audio location.
 - `[parakeet_rs]`: Set the default Nemotron model directory and multilingual language prompt. CLI server flags override these values; client `--lang` overrides the language per session.
+- `[parakeet_tdt]`: Parakeet-TDT v3 model directory, interim interval, model copies and threads (see [Parakeet-TDT v3](#parakeet-tdt-v3)).
 - `[transcribe_cpp]`: Set the default transcribe.cpp GGUF model path and language hint (requires the `transcribe-cpp` feature).
 - `[dictation].codec`: Set `"pcm"` (default, accuracy-first) or `"opus"` (bandwidth-saving for remote servers). `ears-dictation --codec` overrides the config value.
 - `[server]`: Default WebSocket port used by `ears server start` and the capture client.

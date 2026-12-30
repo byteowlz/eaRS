@@ -11,7 +11,8 @@ use ears::profiles::{ContextProfile, ProfileMatch};
 use ears::replacement::{ReplacementDictionary, ReplacementEngine, dictionary_paths};
 use std::collections::BTreeMap;
 
-pub(super) const TEXT_FIELDS: [(&str, &str); 8] = [
+pub(super) const TEXT_FIELDS: [(&str, &str); 9] = [
+    ("spk.name", "Display name"),
     ("dict.phrase", "Type a phrase…"),
     ("dict.write", "Canonical text"),
     ("dict.heard", "phrase, phrase"),
@@ -104,7 +105,10 @@ impl NativeSettings {
             let field = cx.new(|cx| TextInput::new(cx, placeholder).bare());
             cx.subscribe(&field, move |this, _, event: &TextInputEvent, cx| {
                 match (id, event) {
-                    ("dict.phrase", TextInputEvent::Change) => this.sync(cx),
+                    ("dict.phrase" | "spk.name", TextInputEvent::Change) => this.sync(cx),
+                    ("spk.name", TextInputEvent::Submit) => {
+                        this.speaker_action("spk.enroll", cx);
+                    }
                     ("dict.write" | "dict.heard", TextInputEvent::Submit) => this.add_entry(cx),
                     (id, TextInputEvent::Submit) if id.starts_with("prof.") => {
                         this.save_profile(cx)
@@ -117,13 +121,13 @@ impl NativeSettings {
         }
         fields
     }
-    fn field(&self, id: &str, cx: &gpui::App) -> String {
+    pub(super) fn field(&self, id: &str, cx: &gpui::App) -> String {
         self.text
             .get(id)
             .map(|f| f.read(cx).text().trim().to_owned())
             .unwrap_or_default()
     }
-    fn set_field(&self, id: &str, value: &str, cx: &mut Context<Self>) {
+    pub(super) fn set_field(&self, id: &str, value: &str, cx: &mut Context<Self>) {
         if let Some(f) = self.text.get(id) {
             f.update(cx, |f, cx| f.set_text(value, cx));
         }
@@ -190,7 +194,13 @@ impl NativeSettings {
                 self.profile.insertion = step(&PROFILE_INSERT, self.profile.insertion, d);
             } else {
                 match id {
-                    "prof.new" => self.edit_profile(None, cx),
+                    "prof.new" | "prof.empty.new" => self.edit_profile(None, cx),
+                    "prof.empty.prompt" => self.copy_agent_prompt(cx),
+                    _ if id.starts_with("prof.example.") => {
+                        if let Ok(i) = id["prof.example.".len()..].parse::<usize>() {
+                            self.use_example(i, cx);
+                        }
+                    }
                     "prof.save" => self.save_profile(cx),
                     "prof.delete" => self.delete_profile(cx),
                     "prof.revert" => {
@@ -386,6 +396,32 @@ impl NativeSettings {
             language: None,
             insertion_mode: None,
         });
+        self.open_profile(p, existing.map(|p| p.name), cx);
+    }
+    /// Open a ready-made example as a new, unsaved profile for review.
+    fn use_example(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((example, about)) = ears::profiles::examples().into_iter().nth(index) else {
+            return;
+        };
+        self.open_profile(example, None, cx);
+        self.say(
+            format!("Example loaded ({about}). Review it, then Save."),
+            cx,
+        );
+    }
+    /// Copy self-contained instructions for a coding agent (same as
+    /// `ears profile prompt`) to the clipboard.
+    fn copy_agent_prompt(&mut self, cx: &mut Context<Self>) {
+        let prompt = ears::profiles::agent_prompt(&ears::profiles::profiles_path());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(prompt));
+        self.say("Agent prompt copied. Paste it into your coding agent.", cx);
+    }
+    fn open_profile(
+        &mut self,
+        p: ContextProfile,
+        existing: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.set_field("prof.name", &p.name, cx);
         self.set_field("prof.bundles", &p.matcher.bundle_id.join(", "), cx);
         self.set_field("prof.apps", &p.matcher.binary.join(", "), cx);
@@ -396,7 +432,7 @@ impl NativeSettings {
         );
         self.set_field("prof.dicts", &p.dictionaries.join(", "), cx);
         self.profile = ProfileEdit {
-            editing: Some(existing.map(|p| p.name)),
+            editing: Some(existing),
             priority: p.priority,
             language: p.language,
             insertion: p.insertion_mode,
@@ -616,8 +652,8 @@ impl PagesView {
                     );
                     scene::switch(s, &id, false);
                     // Unused rows are not drawn; an empty list keeps one quiet key.
-                    scene::show(s, &id, i == 0 && names.is_empty());
                     scene::enable(s, &id, false);
+                    scene::show(s, &id, i == 0 && names.is_empty());
                 }
             }
         }
@@ -656,6 +692,76 @@ impl PagesView {
             Some(Some(n)) => format!("PROFILE  {}", n.to_uppercase()),
         };
         scene::text(s, "prof.head.edit", heading);
+        super::receiver::profiles_state(s, names.is_empty(), open);
+    }
+}
+
+#[cfg(test)]
+mod receiver_tests {
+    use super::*;
+    #[test]
+    fn empty_profile_list_has_one_useful_row_not_a_wall_of_blank_keys() {
+        let view = PagesView {
+            overlay: Default::default(),
+            radius: 8.0,
+            scheme: "auto".into(),
+            result: String::new(),
+            file: None,
+            entries: Vec::new(),
+            dict_page: 0,
+            names: Vec::new(),
+            prof_page: 0,
+            editing: None,
+            priority: 0,
+            language: None,
+            insertion: None,
+        };
+        let mut s = scene::initial();
+        view.write(&mut s);
+        assert!(s.state.controls["prof.item.0"].visible);
+        for i in 1..PROFILE_ROWS {
+            assert!(!s.state.controls[&format!("prof.item.{i}")].visible);
+        }
+        assert!(s.state.controls["prof.new"].visible);
+    }
+
+    /// Regression: the first New profile must show a complete editor.
+    #[test]
+    fn new_first_profile_shows_every_editor_field() {
+        let mut view = PagesView {
+            overlay: Default::default(),
+            radius: 8.0,
+            scheme: "auto".into(),
+            result: String::new(),
+            file: None,
+            entries: Vec::new(),
+            dict_page: 0,
+            names: Vec::new(),
+            prof_page: 0,
+            editing: None,
+            priority: 0,
+            language: None,
+            insertion: None,
+        };
+        let mut s = scene::initial();
+        s.state.active_page = "profiles".into();
+        view.write(&mut s);
+        view.editing = Some(None);
+        view.write(&mut s);
+        for id in [
+            "prof.name",
+            "prof.priority",
+            "prof.bundles",
+            "prof.lang",
+            "prof.insert",
+        ] {
+            let (d, c, state) = s.control(id).unwrap();
+            assert!(
+                state.visible && s.control_visible(d, c),
+                "{id}: {state:?} module {}",
+                c.module_id
+            );
+        }
     }
 }
 

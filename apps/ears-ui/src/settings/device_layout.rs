@@ -116,8 +116,11 @@ pub(super) fn initial() -> Snapshot {
             s = candidate;
         }
     }
-    s
+    receiver::initial(s)
 }
+
+#[path = "device_layout_receiver.rs"]
+pub(super) mod receiver;
 
 const BASE: &str =
     include_str!("../../../../vendor/device/spec/fixtures/device-scene-v1/ears-input.json");
@@ -269,9 +272,13 @@ struct Column<'a> {
 }
 impl<'a> Column<'a> {
     fn new(b: &'a mut Builder, module: &'static str, full: Span, top: f64) -> Self {
-        let label = full.first(LABEL_WIDTH);
+        // One three-column grid per plate: the label takes the first column,
+        // every control spans the other two, so a two-key row lines up with
+        // (and matches the width of) the three-key banks above it.
+        let column = full.tracks(3, GAP);
+        let label = column[0];
         let control = Span {
-            left: label.right + GAP,
+            left: column[1].left,
             right: full.right,
         };
         let value = control.inset(SIDE_KEY + INNER);

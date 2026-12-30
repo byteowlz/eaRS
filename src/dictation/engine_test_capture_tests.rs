@@ -121,3 +121,120 @@ fn settings_test_capture_reaches_ui_only_and_restores_output() {
         |e| matches!(e, DictationEvent::Error { message } if message.contains("Stop dictation"))
     ));
 }
+
+fn trial_engine(
+    config: AppConfig,
+) -> (
+    Engine,
+    Arc<Shared>,
+    crossbeam_channel::Receiver<DictationEvent>,
+) {
+    let dir = std::env::temp_dir().join(format!("ears-trial-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (events_tx, events_rx) = unbounded();
+    let (commands_tx, commands_rx) = unbounded();
+    let shared = Arc::new(Shared::new(&config, true, events_tx, commands_tx, false));
+    let engine = Engine {
+        target_reader: frontmost_app,
+        secure_input_reader: |_| false,
+        replacement: ReplacementReloader::new(config.replacement.clone()),
+        recorder: TranscriptRecorder::new(config.transcripts.clone()),
+        buffer: LiveWordBuffer::new(Duration::from_millis(700)),
+        inserter: Inserter::new(InsertionMode::Clipboard).unwrap(),
+        profiles: None,
+        backend: BackendInfo::default(),
+        writer: None,
+        base_lang: None,
+        effective_lang: None,
+        base_insertion_mode: InsertionMode::Clipboard,
+        active_profile: None,
+        pinned_profile: None,
+        last_profile_eval: None,
+        was_capturing: false,
+        utterance: Vec::new(),
+        router: Router::new(VoiceMode::Dictation),
+        auto_pause: Default::default(),
+        registry: Registry::new(dir.join("commands.toml")),
+        just_finished: false,
+        ping_sent: Arc::new(Mutex::new(None)),
+        history: None,
+        last_level_at: None,
+        last_level_log_at: None,
+        input: Arc::new(input::InputSlot::detached()),
+        config,
+        options: DictationOptions::default(),
+        shared: shared.clone(),
+        commands: commands_rx,
+    };
+    (engine, shared, events_rx)
+}
+
+fn trial_state(events: &crossbeam_channel::Receiver<DictationEvent>) -> (bool, Option<String>) {
+    use crate::dictation::wake_speaker::trial::TrialEvent;
+    events
+        .try_iter()
+        .find_map(|e| match e {
+            DictationEvent::SpeakerTrial(TrialEvent::State { active, reason }) => {
+                Some((active, reason))
+            }
+            _ => None,
+        })
+        .expect("a trial state event")
+}
+
+#[test]
+fn speaker_trial_needs_wake_listening_a_selected_speaker_and_no_dictation() {
+    let mut config = AppConfig::default();
+    config.transcripts.enabled = false;
+    let (mut engine, shared, events) = trial_engine(config.clone());
+    engine
+        .handle_command(DictationCommand::SetSpeakerTrial(true))
+        .unwrap();
+    let (active, reason) = trial_state(&events);
+    assert!(!active && reason.unwrap().contains("wake listening"));
+    assert!(!shared.speaker_trial_active());
+
+    config.dictation.wake = toml::from_str(
+        "enabled = true\ncommand = ['detector']\n[actions]\nhey_oqto = 'start_dictation'\n",
+    )
+    .unwrap();
+    let (mut engine, shared, events) = trial_engine(config.clone());
+    engine
+        .handle_command(DictationCommand::SetSpeakerTrial(true))
+        .unwrap();
+    let (active, reason) = trial_state(&events);
+    assert!(!active && reason.unwrap().contains("enrolled speaker"));
+    assert!(!shared.speaker_trial_active());
+
+    config.dictation.wake.speaker.local =
+        Some(crate::dictation::wake_speaker::local::LocalConfig {
+            model: "/explicit/model.onnx".into(),
+            runtime: None,
+            registry: None,
+            voice_ids: vec!["vox-fixture".into()],
+            minimum_ms: 300,
+            maximum_ms: 2000,
+            window_ms: 1200,
+            tuning: None,
+        });
+    // Annotation may stay off: the test is independent of the live switch.
+    config.dictation.wake.speaker.enabled = Some(false);
+    let (mut engine, shared, events) = trial_engine(config.clone());
+    shared.set_capturing(true);
+    engine
+        .handle_command(DictationCommand::SetSpeakerTrial(true))
+        .unwrap();
+    let (active, reason) = trial_state(&events);
+    assert!(!active && reason.unwrap().contains("Stop dictation"));
+    shared.set_capturing(false);
+    engine
+        .handle_command(DictationCommand::SetSpeakerTrial(true))
+        .unwrap();
+    assert_eq!(trial_state(&events), (true, None));
+    assert!(shared.speaker_trial_active() && !shared.is_capturing());
+    engine
+        .handle_command(DictationCommand::SetSpeakerTrial(false))
+        .unwrap();
+    assert_eq!(trial_state(&events), (false, None));
+    assert!(!shared.speaker_trial_active());
+}

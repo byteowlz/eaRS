@@ -1,0 +1,18 @@
+# Local recognition experiment, not a qualified speaker filter.
+# Relative paths resolve beside THIS file when passed to `ears speaker`.
+# Schema: ../docs/wake-speaker.schema.json
+model = "/absolute/path/to/pinned/encoder.onnx"
+# runtime = "/absolute/path/to/trusted/libonnxruntime.dylib"
+# registry = "/absolute/path/to/canonical/voice-registry"
+
+# Empty is allowed for preparing enrollment; configure/inspect require an explicit selection.
+# After enrollment, put the exact returned canonical IDs here. Empty NEVER means all voices.
+voice_ids = []
+minimum_ms = 300
+maximum_ms = 2000
+window_ms = 1200
+
+# No thresholds by default: Uncalibrated with diagnostic candidates, never a forced name.
+# If you choose provisional thresholds, add [tuning] with ALL four fields:
+# confident, tentative, minimum_margin, numerical_guard.
+# Tuning is local and unqualified; changing a duration bound requires compatible re-enrollment.

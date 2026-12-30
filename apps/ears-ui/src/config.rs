@@ -220,6 +220,15 @@ pub struct DictationUiConfig {
     pub hotkey_mode: Option<DictationHotkeyMode>,
     /// Evaluate context profiles.
     pub profiles: bool,
+    /// Recognition language requested on connect and changed live in
+    /// Settings, e.g. `auto`, `de`. Unset leaves the server's default
+    /// (multilingual Nemotron defaults to `auto`).
+    pub language: Option<String>,
+    /// Recognizer engine requested on connect and switched live in Settings,
+    /// from the engines the connected server listed (`parakeet-rs`,
+    /// `moonshine`, `parakeet-tdt`, `transcribe-cpp`, ...). Unset leaves the
+    /// server's own default engine loaded and untouched.
+    pub engine: Option<String>,
 }
 
 impl Default for DictationUiConfig {
@@ -230,6 +239,8 @@ impl Default for DictationUiConfig {
             escape_cancels: true,
             hotkey_mode: None,
             profiles: true,
+            language: None,
+            engine: None,
         }
     }
 }

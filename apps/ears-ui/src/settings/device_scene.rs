@@ -43,18 +43,22 @@ pub(super) fn enable(s: &mut Snapshot, id: &str, enabled: bool) {
     control.visible = true;
     control.enabled = enabled;
 }
+/// Set only whether a control can be used; the layout decides where and whether it shows.
+pub(super) fn set_enabled(s: &mut Snapshot, id: &str, enabled: bool) {
+    state(s, id).enabled = enabled;
+}
+/// Replace a control's help text (shown in the footer display on hover).
+pub(super) fn describe(s: &mut Snapshot, id: &str, help: &str) {
+    if let Some(control) = s.scene.devices[0].controls.iter_mut().find(|c| c.id == id) {
+        help.clone_into(&mut control.description);
+    }
+}
 pub(super) fn label(s: &mut Snapshot, id: &str, label: &str) {
     if let Some(control) = s.scene.devices[0].controls.iter_mut().find(|c| c.id == id) {
         label.clone_into(&mut control.label);
         label.clone_into(&mut control.accessible_name);
     }
 }
-pub(super) fn capacity(s: &Snapshot, id: &str) -> (usize, usize) {
-    s.control(id)
-        .and_then(|(_, c, _)| c.matrix.as_ref())
-        .map_or((40, 1), |m| (m.cols as usize, m.rows as usize))
-}
-
 /// Human shortcut text on the matrix: `ctrl+shift+v` -> `⌃⇧V`, `right_option` -> `Right ⌥`.
 pub(super) fn shortcut_text(combo: Option<&str>) -> String {
     let Some(combo) = combo.filter(|c| !c.trim().is_empty()) else {
@@ -185,6 +189,13 @@ mod tests {
     #[test]
     fn range_previews_are_valid_ui_edits_but_disabled_and_out_of_bounds_actions_are_rejected() {
         let mut snapshot = initial();
+        super::super::device_layout::receiver::update(
+            &mut snapshot,
+            super::super::device_layout::receiver::View {
+                details: super::super::device_layout::receiver::Details::Speech,
+                ..Default::default()
+            },
+        );
         let mut action = device_scene::Action {
             schema_version: 1,
             scene_id: snapshot.scene.id.clone(),
@@ -242,7 +253,7 @@ mod tests {
             scene_id: snapshot.scene.id.clone(),
             scene_revision: snapshot.scene.revision,
             state_revision: snapshot.state.revision,
-            control_id: "language.next".into(),
+            control_id: "server.next".into(),
             interaction_id: "test.i1".into(),
             sequence: 0,
             phase: device_scene::Phase::Preview,

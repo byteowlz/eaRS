@@ -1,10 +1,10 @@
 {
   "name": "@byteowlz/ears-browser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Standalone browser recognition: local Moonshine or explicitly selected eaRS WebSocket",
+  "description": "Standalone browser recognition: local Moonshine, local TinyASR or explicit eaRS WebSocket",
   "license": "MIT",
-  "exports": { ".": "./src/index.ts", "./stage-runtime": "./scripts/stage-runtime.mjs" },
+  "exports": { ".": "./src/index.ts", "./stage-runtime": "./scripts/stage-runtime.mjs", "./stage-tinyasr": "./scripts/stage-tinyasr.mjs" },
   "files": ["src", "scripts", "README.md", "LICENSE"],
   "scripts": {
     "test": "bun test",

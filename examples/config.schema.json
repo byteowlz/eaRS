@@ -11,48 +11,36 @@
     },
     "storage": {
       "type": "object",
-      "description": "Storage configuration for models and reference audio",
-      "properties": {
-        "model_dir": {
-          "type": "string",
-          "default": "default",
-          "description": "Model storage directory. Use 'default' for HuggingFace cache, or specify a custom path"
-        },
-        "ref_audio": {
-          "type": "string",
-          "default": "~/.local/share/ears/ref_audio",
-          "description": "Reference audio directory for language priming"
-        }
-      },
-      "required": [
-        "model_dir",
-        "ref_audio"
-      ],
-      "additionalProperties": false
+      "deprecated": true,
+      "description": "Ignored. Model cache and reference-audio settings of the removed Kyutai engine; existing files still load (with a warning). Safe to delete."
     },
     "model": {
       "type": "object",
-      "description": "Model configuration",
-      "properties": {
-        "prime_languages": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [],
-          "description": "Languages to prime on model startup (e.g., ['de', 'ja']). Improves transcription accuracy for these languages from the first words"
-        }
-      },
-      "additionalProperties": false
+      "deprecated": true,
+      "description": "Ignored. Language priming (prime_languages) of the removed Kyutai engine; existing files still load (with a warning). Safe to delete."
     },
     "moonshine": {
       "type": "object",
-      "description": "Native Moonshine Tiny Streaming engine (optional moonshine build feature)",
+      "description": "Native Moonshine Tiny or Small Streaming engine (optional moonshine build feature)",
       "properties": {
         "model_dir": {
           "type": "string",
           "description": "Local native ORT export bundle, including a private fine-tune. CLI --moonshine-model takes precedence. If omitted, the public German Tiny runtime assets are downloaded from the official Moonshine CDN into HF_HOME/moonshine (SHA-256 verified). Explicit paths never download or fall back."
         }
+      },
+      "additionalProperties": false
+    },
+    "parakeet_tdt": {
+      "type": "object",
+      "description": "Parakeet-TDT 0.6B v3 utterance engine (--engine parakeet-tdt, feature parakeet-tdt). The model detects the language itself; there is no language setting.",
+      "properties": {
+        "model_dir": {"type": ["string", "null"], "default": null, "description": "Directory with encoder-model.onnx (+ .data, or the int8 variant), decoder_joint-model.onnx and vocab.txt. Unset: the pinned istupakov/parakeet-tdt-0.6b-v3-onnx export is downloaded into the HF cache when parakeet-tdt is the default engine. CLI --parakeet-tdt-model overrides it."},
+        "interim_interval_ms": {"type": "integer", "minimum": 0, "default": 1000, "description": "Audio between interim re-decodes of the current utterance; 0 disables interims. CLI --parakeet-tdt-interim-ms."},
+        "instances": {"type": "integer", "minimum": 1, "default": 1, "description": "Independent model copies decoding at the same time. CLI --parakeet-tdt-instances."},
+        "threads": {"type": "integer", "minimum": 0, "default": 0, "description": "ONNX Runtime intra-op threads per copy; 0 keeps the default (4). CLI --parakeet-tdt-threads."},
+        "max_utterance_secs": {"type": "number", "default": 20.0, "description": "Longest pause-free stretch decoded as one utterance; older words are committed beyond it."},
+        "endpoint_silence_ms": {"type": "integer", "minimum": 0, "default": 600, "description": "Engine-side silence endpoint for clients without server speech boundaries; 0 relies on the boundary VAD alone."},
+        "left_context_secs": {"type": "number", "minimum": 0, "maximum": 30, "default": 4.0, "description": "Already committed audio decoded before each utterance as context, so short pauses do not cut the model's context; only words after it are used. 0 disables."}
       },
       "additionalProperties": false
     },
@@ -68,6 +56,12 @@
           "type": "string",
           "default": "auto",
           "description": "Default multilingual Nemotron language prompt (for example auto, en, de, es, ja). Client/session --lang overrides this value."
+        },
+        "threads": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "ONNX Runtime intra-op threads for the shared Nemotron sessions; 0 keeps the engine default (4). Raises measured real-time capacity on many-core hosts. CLI --parakeet-rs-threads overrides this value."
         }
       },
       "additionalProperties": false
@@ -93,6 +87,17 @@
           "default": false,
           "description": "Enable listener mode to allow read-only clients to monitor transcription streams"
         },
+        "management": {
+          "type": "object",
+          "description": "Separate optional HTTPS management listener; does not change inference authentication.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "default": false},
+            "auth": {"type": "string", "enum": ["paired", "open"], "default": "paired", "description": "Open deliberately permits every reachable client; never inferred from a private address."},
+            "listen": {"type": "string", "default": "127.0.0.1:8766"},
+            "public_url": {"type": ["string", "null"], "default": null, "description": "Reachable HTTPS origin; required for wildcard listen."}
+          }
+        },
         "listener_tokens": {
           "type": "array",
           "items": {
@@ -113,6 +118,27 @@
         "timeout_ms": {"type": "integer", "default": 60000, "description": "Per-utterance bound; the child is killed when it overruns"},
         "max_utterance_secs": {"type": "integer", "default": 120, "description": "Longest utterance kept; longer audio is refused, not truncated"},
         "temp_dir": {"type": ["string", "null"], "default": null, "description": "Where temporary WAVs are written and removed"}
+      },
+      "additionalProperties": false
+    },
+    "cohere_redux": {
+      "type": "object",
+      "description": "Experimental offline Cohere Nano Redux worker. Requires --features cohere-redux on Unix; see docs/cohere-redux.md.",
+      "properties": {
+        "command": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Worker executable and fixed arguments (no shell). An empty command disables it."}
+      },
+      "additionalProperties": false
+    },
+    "voxtral": {
+      "type": "object",
+      "description": "Voxtral Realtime (Apache-2.0) through the ears-voxtral/1 sidecar in tools/voxtral-sidecar (MLX on Apple Silicon, vLLM adapter on NVIDIA). Requires --features voxtral. Set command (spawned and supervised by the server) or endpoint (already running); both empty keeps it off. No implicit model download. See docs/voxtral.md.",
+      "properties": {
+        "command": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Sidecar program and arguments, e.g. [\"/opt/eaRS/tools/voxtral-sidecar/.venv/bin/ears-voxtral-sidecar\", \"serve\"]. The server appends --listen, --max-streams, --token-env and --exit-on-stdin-eof."},
+        "args": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Extra sidecar arguments, e.g. [\"--delay-ms\", \"480\"] or [\"--backend\", \"vllm\", \"--vllm-url\", \"ws://127.0.0.1:8000/v1/realtime\"]"},
+        "endpoint": {"type": ["string", "null"], "default": null, "description": "Running sidecar to connect to: unix:/path or tcp:host:port"},
+        "token_env": {"type": ["string", "null"], "default": null, "description": "Environment variable holding the shared token of a TCP endpoint"},
+        "startup_timeout_s": {"type": "integer", "default": 300, "description": "Bound on a spawned sidecar's model load"},
+        "finish_timeout_s": {"type": "number", "default": 8.0, "description": "Bound on the final drain; on expiry no Final/ACK is sent and the slot is released"}
       },
       "additionalProperties": false
     },
@@ -315,7 +341,7 @@
         },
         "wake": {
           "type": "object",
-          "description": "Optional wake-phrase trigger. eaRS streams 16 kHz audio while dictation is paused to an external detector process (wake-stream/1) and maps reported phrases to actions. Evidence only: a detection can do what the toggle hotkey does, nothing more.",
+          "description": "Optional wake-phrase trigger. eaRS streams 16 kHz audio while dictation is paused to a detector (a waqy release in-process, or an external wake-stream/1 process) and maps reported phrases to actions. Evidence only: a detection can do what the toggle hotkey does, nothing more.",
           "properties": {
             "enabled": {
               "type": "boolean",
@@ -390,6 +416,7 @@
               ],
               "description": "Leading words dropped once after a wake (the wake phrase as the ASR spells it)"
             },
+            "backend": {"type": "string", "enum": ["auto", "process"], "default": "auto", "description": "auto runs a `waqy listen` command in-process through the waqy library when eaRS is built with wake-native (no waqy on PATH needed, e.g. in the app bundle); any other command, or process, is spawned as a wake-stream/1 process."},
             "stop_phrases": {
               "type": "array",
               "items": {
@@ -519,8 +546,5 @@
       "additionalProperties": false
     }
   },
-  "required": [
-    "storage"
-  ],
   "additionalProperties": false
 }

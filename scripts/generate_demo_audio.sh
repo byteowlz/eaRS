@@ -18,7 +18,7 @@ echo ""
 
 # Text passages for each file (all English, longer for better demo)
 TEXTS=(
-    "Welcome to the parallel transcription demonstration. This is a test of the ears server with multiple concurrent audio streams. Each pane will show real time speech recognition processing different audio sources simultaneously. The kyutai model handles batched inference efficiently."
+    "Welcome to the parallel transcription demonstration. This is a test of the ears server with multiple concurrent audio streams. Each pane will show real time speech recognition processing different audio sources simultaneously. The server handles concurrent inference efficiently."
     "Hello and welcome to today's broadcast. We are testing a sophisticated speech recognition system that can process many audio streams at once. This technology uses advanced machine learning to transcribe speech in real time with high accuracy."
     "This is another test audio file for the transcription system. In production environments you might have multiple users streaming audio from different microphones. The server handles each stream independently while maximizing GPU utilization through batched processing."
     "Thank you for joining us on this demonstration of automatic speech recognition. Our system demonstrates the power of modern neural networks for converting spoken words into accurate text transcriptions."

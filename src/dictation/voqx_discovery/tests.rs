@@ -69,12 +69,17 @@ mod unix {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new(body: &str) -> Self {
+            // Wall-clock nanos alone collide across parallel tests (macOS resolves microseconds).
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let dir =
-                std::env::temp_dir().join(format!("ears-provider-{}-{nonce}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "ears-provider-{}-{nonce}-{unique}",
+                std::process::id()
+            ));
             std::fs::create_dir(&dir).unwrap();
             let file = dir.join("provider with spaces");
             std::fs::write(&file, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
@@ -91,7 +96,9 @@ mod unix {
     #[tokio::test]
     async fn executable_probe_uses_only_capabilities_and_json_arguments() {
         let json = String::from_utf8(capabilities(true)).unwrap();
-        let fixture = Fixture::new(&format!("[ \"$#\" = 2 ] && [ \"$1\" = capabilities ] && [ \"$2\" = --json ] || exit 3\nprintf '%s\\n' '{json}'"));
+        let fixture = Fixture::new(&format!(
+            "[ \"$#\" = 2 ] && [ \"$1\" = capabilities ] && [ \"$2\" = --json ] || exit 3\nprintf '%s\\n' '{json}'"
+        ));
         let result = discover(Some(&fixture.0)).await;
         assert_eq!(result.status, DiscoveryStatus::CompatibleExecutable);
         assert_eq!(result.executable, Some(fixture.0.canonicalize().unwrap()));
@@ -129,11 +136,13 @@ mod unix {
         let start = Instant::now();
         let result = probe(&slow.0, Duration::from_millis(80)).await;
         assert_eq!(result.status, DiscoveryStatus::ProbeFailed);
-        assert!(result
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("timed out"));
+        assert!(
+            result
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out")
+        );
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

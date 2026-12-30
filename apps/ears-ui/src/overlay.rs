@@ -127,17 +127,31 @@ pub fn is_active(cx: &App) -> bool {
         .unwrap_or(false)
 }
 
+/// Physical release is a hard presentation boundary, not an ASR/linger deadline.
+fn overlay_requested(overlay: &OverlayConfig, hotkey_released: bool) -> bool {
+    overlay.enabled && overlay.transcript != TranscriptStyle::Hidden && !hotkey_released
+}
+
 /// Reconcile the island window with the model. Called every tick.
 pub fn sync(cx: &mut App) {
     let model = runtime::model(cx);
-    let (overlay, phase, engine_running) = model.read_with(cx, |m, _| {
-        (m.ui.overlay.clone(), m.phase(), m.engine_running())
+    let (overlay, phase, engine_running, hotkey_released) = model.read_with(cx, |m, _| {
+        (
+            m.ui.overlay.clone(),
+            m.phase(),
+            m.engine_running(),
+            m.engine
+                .as_ref()
+                .is_some_and(|engine| engine.hotkey_released()),
+        )
     });
 
     crate::recording_notch::sync(&overlay, cx);
     let overlay =
         crate::recording_notch::effective(&overlay, platform::passive_previews_supported());
-    if !overlay.enabled || overlay.transcript == TranscriptStyle::Hidden {
+    if !overlay_requested(&overlay, hotkey_released) {
+        // Bypass finalizing/error phases, dormant-dot and the linger timer after
+        // release. A new generation automatically clears the engine's stop token.
         close(cx);
         return;
     }

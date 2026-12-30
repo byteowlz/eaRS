@@ -1,6 +1,9 @@
 //! Local capture cut and the separately owned, bounded ASR completion window.
 use super::*;
 
+/// At most one second of capture queued at release is sent before the drain.
+const RELEASE_TAIL_SAMPLES: usize = 24_000;
+
 impl Engine {
     pub(super) fn begin_local_pause(&mut self, generation: u64, request_id: u64) -> Result<bool> {
         let cancel_epoch = self.shared.cancel_epoch.load(Ordering::SeqCst);
@@ -15,6 +18,161 @@ impl Engine {
             self.auto_pause.runtime.as_mut().unwrap().stop();
             return Ok(false);
         };
+        self.enter_local_pause(
+            generation,
+            paused_generation,
+            request_id,
+            cancel_epoch,
+            target,
+            secure_at_pause,
+        );
+        eprintln!("auto-pause: local capture paused; wake rearmed; ASR finalization pending");
+        Ok(true)
+    }
+
+    /// Finalize an explicit push-to-talk release through the same owned, bounded
+    /// window as an idle pause: send what was captured, flush the Opus tail, ask
+    /// for an ordered drain and type late words only into the unchanged target.
+    /// `None` leaves the legacy immediate end in place (no drain support, a
+    /// cancel, a non-hotkey stop, or nothing connected).
+    pub(super) fn begin_release_drain(
+        &mut self,
+        audio_rx: &Receiver<Vec<f32>>,
+        encoder: &mut Option<kaudio::ogg_opus::Encoder>,
+    ) -> Result<Option<Flow>> {
+        let Some(owner) = self.auto_pause.capture_generation else {
+            return Ok(None);
+        };
+        let paused = self.shared.capture_generation();
+        let released = self
+            .shared
+            .hotkey_released_generation
+            .load(Ordering::SeqCst)
+            == paused
+            && owner.checked_add(1) == Some(paused);
+        let cancelled = self.shared.hotkey_cancel_pending.load(Ordering::SeqCst)
+            || self.shared.cancel_epoch.load(Ordering::SeqCst)
+                != self.auto_pause.capture_cancel_epoch;
+        if !released
+            || cancelled
+            || self.shared.is_capturing()
+            || !self.auto_pause.capabilities_known
+            || !self.auto_pause.supported
+            || self.auto_pause.local_pause.is_some()
+            || self.auto_pause.draining()
+            || self.writer.is_none()
+            || self.auto_pause.runtime.is_none()
+        {
+            if released
+                && !cancelled
+                && self.auto_pause.capabilities_known
+                && !self.auto_pause.supported
+                && !self.auto_pause.warned
+            {
+                self.auto_pause.warned = true;
+                self.shared.emit(DictationEvent::Error {
+                    message: "this server cannot finalize on key release (no ordered drain); \
+                              the last words may arrive late or not at all"
+                        .into(),
+                });
+            }
+            return Ok(None);
+        }
+        // Audio captured before the key came up may still be queued. It belongs
+        // to this utterance; bound it so a stalled loop cannot replay seconds.
+        let context = if self
+            .history
+            .as_ref()
+            .is_some_and(AudioHistory::client_vad_enabled)
+        {
+            capture_context(self.effective_lang.clone())
+        } else {
+            CommitContext::default()
+        };
+        let mut queued = 0usize;
+        while queued < RELEASE_TAIL_SAMPLES {
+            let Ok(chunk) = audio_rx.try_recv() else {
+                break;
+            };
+            queued += chunk.len();
+            if let Some(flow) = self.observe_capture(&chunk, &context, owner) {
+                return Ok(Some(flow));
+            }
+            let bytes = match encoder.as_mut() {
+                Some(enc) => enc.encode_page(&chunk).context("opus encode failed")?,
+                None => encode_chunk(&chunk),
+            };
+            if !bytes.is_empty() {
+                if let Some(writer) = &self.writer {
+                    let _ = writer.send(WriterCommand::Audio(bytes));
+                }
+            }
+        }
+        let request_id = self
+            .auto_pause
+            .runtime
+            .as_mut()
+            .unwrap()
+            .control
+            .begin_release(owner, Instant::now())?;
+        let target = (self.target_reader)();
+        let secure_at_pause = (self.secure_input_reader)(target.as_ref().and_then(|t| t.pid));
+        if self.shared.take_wake_started() {
+            self.router
+                .arm_wake_strip(&self.config.dictation.wake.strip_words, 3);
+        }
+        let cancel_epoch = self.auto_pause.capture_cancel_epoch;
+        self.enter_local_pause(
+            owner,
+            paused,
+            request_id,
+            cancel_epoch,
+            target,
+            secure_at_pause,
+        );
+        if let Some(encoder) = encoder.as_mut() {
+            match flush_opus_for_drain(encoder) {
+                Ok(bytes) => {
+                    if self
+                        .writer
+                        .as_ref()
+                        .is_none_or(|writer| writer.send(WriterCommand::Audio(bytes)).is_err())
+                    {
+                        return Ok(Some(self.auto_pause_failure(
+                            "transcription writer disconnected during Opus tail flush",
+                        )));
+                    }
+                }
+                Err(err) => {
+                    return Ok(Some(self.auto_pause_failure(&format!(
+                        "Opus tail finalization failed: {err:#}"
+                    ))));
+                }
+            }
+        }
+        let request = serde_json::json!({"type":"drain", "request_id":request_id}).to_string();
+        if self
+            .writer
+            .as_ref()
+            .is_none_or(|writer| writer.send(WriterCommand::Text(request)).is_err())
+        {
+            return Ok(Some(self.auto_pause_failure(
+                "transcription writer disconnected before drain",
+            )));
+        }
+        crate::dictation::vlog!("push-to-talk release: ordered ASR finalization pending");
+        Ok(None)
+    }
+
+    fn enter_local_pause(
+        &mut self,
+        generation: u64,
+        paused_generation: u64,
+        request_id: u64,
+        cancel_epoch: u64,
+        target: Option<crate::frontmost::FrontmostApp>,
+        secure_at_pause: bool,
+    ) {
         self.auto_pause.local_pause = Some(LocalPause {
             owner_generation: generation,
             request_id,
@@ -37,8 +195,7 @@ impl Engine {
             capture_generation: generation,
             state: FinalizationState::Pending,
         });
-        eprintln!("auto-pause: local capture paused; wake rearmed; ASR finalization pending");
-        Ok(true)
+        crate::dictation::vlog!("local capture ended; wake rearmed; ASR finalization pending");
     }
 
     fn pending_generation_matches(&self) -> bool {

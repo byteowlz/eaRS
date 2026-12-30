@@ -22,6 +22,26 @@
       "recommended": true
     },
     {
+      "slug": "cohere-transcribe-2.0",
+      "name": "Cohere Transcribe 2",
+      "languages": "Multilingual (14)",
+      "streaming": false,
+      "default_quant": "Q8_0",
+      "default_size_mb": 2352,
+      "description": "Larger 2B Cohere model, 14 languages; text appears at each pause",
+      "recommended": false
+    },
+    {
+      "slug": "cohere-transcribe-2.0-nano",
+      "name": "Cohere Transcribe 2 Nano",
+      "languages": "Multilingual (14)",
+      "streaming": false,
+      "default_quant": "Q8_0",
+      "default_size_mb": 528,
+      "description": "Accurate 14-language model; text appears at each pause, no interim",
+      "recommended": false
+    },
+    {
       "slug": "nemotron-speech-streaming-en-0.6b",
       "name": "Nemotron Speech Streaming EN",
       "languages": "English",

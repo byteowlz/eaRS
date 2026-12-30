@@ -1,5 +1,19 @@
 import { PcmResampler, pcmFloat32LE } from "./audio";
-import type { Emit, RecognitionAdapter, RecognitionOptions } from "./types";
+import { providerInterval } from "./capture-clock";
+import type { Emit, ProviderInterval, RecognitionAdapter, RecognitionOptions } from "./types";
+
+type WireWord = { word: string; start_time?: unknown; end_time?: unknown };
+type WireMessage = Partial<WireWord> & {
+	type: string;
+	text?: string;
+	active?: boolean;
+	words?: WireWord[];
+};
+
+function extendInterval(acc: ProviderInterval | null | undefined, next: ProviderInterval | undefined) {
+	if (acc === null || !next) return null;
+	return { start: Math.min(acc?.start ?? next.start, next.start), end: Math.max(acc?.end ?? next.end, next.end), granularity: "segment" } as const;
+}
 
 type EarsOptions = Extract<RecognitionOptions, { provider: "ears" }>;
 export type SocketFactory = (url: string) => WebSocket;
@@ -14,6 +28,7 @@ export class EarsAdapter implements RecognitionAdapter {
 	private finishing = false;
 	private segment = 0;
 	private words: string[] = [];
+	private interval?: ProviderInterval | null;
 	private preview = "";
 	private interim = false;
 	private committedWords = 0;
@@ -102,34 +117,49 @@ export class EarsAdapter implements RecognitionAdapter {
 	private command(command: object) {
 		this.socket?.send(JSON.stringify(command));
 	}
-	private update(text: string) {
+	private update(text: string, interval?: ProviderInterval | null) {
 		this.preview = text;
-		this.emit({ type: "preview", id: String(this.segment), text });
+		this.emit({ type: "preview", id: String(this.segment), text, interval: interval ?? undefined });
 	}
-	private complete(text: string) {
+	private complete(text: string, interval?: ProviderInterval | null) {
 		if (text.trim())
 			this.emit({
 				type: "completed",
 				id: String(this.segment),
 				text: text.trim(),
+				interval: interval ?? undefined,
 			});
 		this.segment++;
 		this.words = [];
+		this.interval = undefined;
 		this.preview = "";
 		this.interim = false;
 	}
-	private handleMessage(message: {
-		type: string;
-		word?: string;
-		text?: string;
-		active?: boolean;
-		words?: { word: string }[];
-	}) {
+	private receiveWord(message: WireMessage) {
+		if (typeof message.word !== "string" || !message.word.trim()) return;
+		const text = message.word.trim();
+		const interval = providerInterval(message.start_time, message.end_time, "word");
+		this.words.push(text);
+		this.interval = extendInterval(this.interval, interval);
+		if (interval) this.emit({ type: "word", id: `word:${this.segment}:${this.words.length}`, text, interval });
+		if (!this.interim) this.update(this.words.join(" "), this.interval);
+	}
+	private receiveFinal(message: WireMessage) {
+		// In boundary mode the final is a full-session summary, not a new turn.
+		if (this.boundarySeen && Array.isArray(message.words)) {
+			const tail = message.words.slice(this.committedWords);
+			const interval = tail.reduce<ProviderInterval | null | undefined>((range, word) =>
+				extendInterval(range, providerInterval(word.start_time, word.end_time, "word")), undefined);
+			this.complete(tail.map((word) => word.word).join(" "), interval);
+		} else {
+			this.complete(this.boundarySeen ? this.preview : (message.text ?? this.preview));
+		}
+		this.finalReceived?.();
+	}
+	private handleMessage(message: WireMessage) {
 		switch (message.type) {
 			case "word":
-				if (typeof message.word !== "string" || !message.word.trim()) return;
-				this.words.push(message.word.trim());
-				if (!this.interim) this.update(this.words.join(" "));
+				this.receiveWord(message);
 				break;
 			case "interim":
 				if (typeof message.text !== "string") return;
@@ -142,23 +172,12 @@ export class EarsAdapter implements RecognitionAdapter {
 				this.emit({ type: "speech", active: message.active });
 				if (!message.active) {
 					this.committedWords += this.words.length;
-					this.complete(this.preview || this.words.join(" "));
+					this.complete(this.preview || this.words.join(" "), this.interim ? undefined : this.interval);
 				}
 				break;
-			case "final": {
-				// In boundary mode the final is a full-session summary, not a new turn.
-				const text = this.boundarySeen
-					? Array.isArray(message.words)
-						? message.words
-								.slice(this.committedWords)
-								.map((word) => word.word)
-								.join(" ")
-						: this.preview
-					: (message.text ?? this.preview);
-				this.complete(text);
-				this.finalReceived?.();
+			case "final":
+				this.receiveFinal(message);
 				break;
-			}
 		}
 	}
 	private send(audio: Float32Array) {

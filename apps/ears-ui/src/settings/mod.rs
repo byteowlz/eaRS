@@ -5,6 +5,7 @@
 
 mod auto_pause;
 mod live_settings;
+mod wake_toggle;
 use live_settings::LiveSetting;
 mod microphone;
 pub(crate) use microphone::persist_input_device;
@@ -446,6 +447,19 @@ impl SettingsView {
     }
 
     fn apply_server(&mut self, cx: &mut Context<Self>) {
+        if !self.model.read(cx).recognizer_change_allowed() {
+            self.model.update(cx, |model, cx| {
+                model.error = Some(crate::app::UiError {
+                    kind: crate::app::ErrorKind::Other,
+                    message:
+                        "Finish dictation and wait for its final words before changing servers"
+                            .into(),
+                    since: std::time::Instant::now(),
+                });
+                cx.notify();
+            });
+            return;
+        }
         if !self.model.read(cx).configuration_is_preview {
             if let Err(error) = ears::config::AppConfig::path()
                 .and_then(|path| crate::bootstrap::finish_setup(&path))

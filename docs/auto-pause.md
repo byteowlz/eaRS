@@ -61,8 +61,9 @@ cargo build --release --bin ears-server --features parakeet-rs,moonshine
 ```
 
 **Local pause does not require a server capability, response or connection.**
-`dictation-drain/1` is an optional stronger ASR-completion contract; Moonshine and
-Parakeet implement it. Legacy servers receive no unsupported drain command.
+`dictation-drain/1` is an optional stronger ASR-completion contract; Moonshine,
+Parakeet and transcribe.cpp (Voxtral Realtime, streaming GGUFs) implement it.
+Legacy servers receive no unsupported drain command.
 A later capability advertisement can upgrade the pending operation once, behind
 all pre-cut audio and the Opus flush. Neither a timeout nor a legacy Final is
 invented confirmation. A source build is not an installed/live-qualified deployment.
@@ -159,9 +160,12 @@ changes recording PCM or the detector clock. Malformed PCM, nonfinite samples or
 Opus decoding errors terminate the server stream rather than acknowledging a
 stream with dropped input.
 
-Parakeet audio, language, boundary and drain commands share one bounded FIFO.
-The worker flushes even a short accepted tail and propagates decoder errors;
-failed admission/inference never ACKs. Moonshine uses its ordered native worker.
+Parakeet and transcribe.cpp share one bounded FIFO per session for audio,
+language, boundary and drain, so the barrier can only run after every accepted
+chunk. Their workers flush even a short accepted tail and propagate decoder
+errors; failed admission/inference never ACKs. Moonshine uses its ordered native
+worker. A client that leaves cancels the session between feeds: transcribe.cpp
+drops the native stream and releases its permit without emitting Final or ACK.
 Server finish/write deadlines close failed streams without fabricating an ACK.
 Native in-flight inference cannot be forcibly cancelled; its capacity permit
 remains held until the worker returns. These mechanisms apply to the owned
@@ -201,3 +205,21 @@ other key pressed during a modifier-only hold discards it (a `right_option` +
 when the key went down is left alone on release. Escape keeps its existing
 cancel behaviour. Only the key identity and modifiers are observed; eaRS never
 swallows keys, so holding Option still reaches the focused app as a modifier.
+
+Release is an explicit end, so it finalizes like an idle pause, with or without
+auto-pause configured. Streaming engines hold the last ~0.5-1 s back and the
+server's boundary detector only flushes it after silence, which a release never
+sends. When the server advertises `dictation-drain/1`, the client therefore
+sends the audio still queued at release (at most 1 s), flushes the Opus tail and
+requests an ordered drain; late words follow the pending-finalization rules
+above (same app and window only, otherwise retained as a deferred transcript;
+bounded by `drain_timeout_ms`). A cancel at any point of the hold, a discarded
+short tap or a non-hotkey stop never drains. Servers without the capability keep
+the old immediate end, and the client reports that the last words may be lost.
+
+Holding the key no longer needs a release for the last word either. With
+auto-pause's local detector loaded, about 250 ms of quiet after speech makes the
+client send `endutterance` (servers advertising `utterance-end/1`), so the engine
+flushes its held-back tail while the key is still down. Without the local
+detector, the server's own boundary detector does the same after ~300 ms below
+its fixed loudness threshold, which a noisy room may never reach.

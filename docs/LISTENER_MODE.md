@@ -252,7 +252,7 @@ Once subscribed, listeners receive the same transcription messages as active cli
 {
   "type": "whisper_processing",
   "sentence_id": "uuid",
-  "original_text": "text from Kyutai model",
+  "original_text": "text from the ASR engine",
   "start_time": 1.0,
   "end_time": 3.5
 }

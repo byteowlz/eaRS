@@ -7,6 +7,7 @@
 //! writes config files. Keep the suspension guard until save/cancel/close.
 
 use super::{Combo, Listener, Shared, apply_modifier, named_key};
+use crate::dictation::vlog;
 use crate::config::HotkeyConfig;
 use anyhow::{Result, bail};
 use std::sync::{Arc, Mutex, Weak};
@@ -301,6 +302,14 @@ impl HotkeyController {
         state.listener_error = Some(error);
     }
 
+    /// A retried OS listener delivered events again.
+    pub(super) fn listener_recovered(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.listener_error.take().is_some() {
+            vlog!("hotkey listener recovered");
+        }
+    }
+
     pub(super) fn event(&self, key: rdev::Key, down: bool, shared: &Shared) {
         let mut state = self.state.lock().unwrap();
         let held_before = state.listener.down.clone();
@@ -537,6 +546,14 @@ mod tests {
                 .contains("input permission denied")
         );
         assert_eq!(control.config().toggle, "ctrl+shift+v");
+        // A retried OS listener that delivers events again restores live updates.
+        control.listener_recovered();
+        let candidate = HotkeyConfig {
+            toggle: "f6".into(),
+            ..HotkeyConfig::default()
+        };
+        control.reconfigure(&candidate).unwrap();
+        assert_eq!(control.config().toggle, "f6");
     }
 
     #[test]
@@ -599,6 +616,51 @@ mod tests {
         assert!(!shared.is_capturing());
         tap(&control, &shared, Key::F5);
         assert!(shared.is_capturing());
+    }
+
+    #[test]
+    fn hold_release_dismisses_only_its_capture_without_waiting_for_asr() {
+        for dedicated in [false, true] {
+            let config = HotkeyConfig {
+                toggle: "f5".into(),
+                mode: crate::config::DictationHotkeyMode::PushToTalk,
+                push_to_talk: dedicated.then(|| "right_option".into()),
+                ..Default::default()
+            };
+            let (control, shared, commands) = fixture(config);
+            let handle = crate::dictation::DictationHandle {
+                shared: shared.clone(),
+            };
+            let key = if dedicated { Key::AltGr } else { Key::F5 };
+            assert!(!handle.hotkey_released());
+            control.event(key, true, &shared);
+            let generation = handle.capture_generation();
+            assert!(handle.is_capturing() && shared.ptt_held());
+            assert!(!handle.hotkey_released());
+            // More silence than the configured pause must not end a held take.
+            assert!(shared.pause_capture_if_current(generation).is_none());
+            // No OS events or real-time waits: model a deliberate long hold.
+            let past = std::time::Instant::now() - std::time::Duration::from_secs(2);
+            {
+                let mut state = control.state.lock().unwrap();
+                state.listener.ptt.started = state.listener.ptt.started.map(|_| past);
+                state.listener.toggle_down = state.listener.toggle_down.map(|_| past);
+            }
+            control.event(key, false, &shared);
+            assert!(!handle.is_capturing() && !shared.ptt_held());
+            assert!(
+                handle.hotkey_released(),
+                "release must dismiss before any engine poll"
+            );
+            assert!(
+                commands.try_recv().is_err(),
+                "release is synchronous, not Cancel"
+            );
+            shared.set_capturing(true); // A new wake/toggle must not inherit dismissal.
+            assert!(!handle.hotkey_released());
+            shared.set_capturing(false); // Ordinary stops retain ordinary linger.
+            assert!(!handle.hotkey_released());
+        }
     }
 
     #[test]

@@ -37,6 +37,12 @@ pub enum SpecialKey {
 
 /// Create the appropriate keyboard implementation for the current platform
 pub fn create_virtual_keyboard() -> Result<Box<dyn VirtualKeyboard>> {
+    create_virtual_keyboard_with(true)
+}
+
+/// Like [`create_virtual_keyboard`]; `prompt` controls whether macOS may show
+/// its Accessibility request. Retries pass `false` so the dialog is not repeated.
+pub fn create_virtual_keyboard_with(prompt: bool) -> Result<Box<dyn VirtualKeyboard>> {
     #[cfg(target_os = "linux")]
     {
         UInputKeyboard::new()
@@ -44,13 +50,13 @@ pub fn create_virtual_keyboard() -> Result<Box<dyn VirtualKeyboard>> {
             .or_else(|e| {
                 eprintln!("Warning: Failed to create uinput keyboard: {}", e);
                 eprintln!("Falling back to enigo (may not work properly on Wayland)");
-                Ok(Box::new(EnigoKeyboard::new()?) as Box<dyn VirtualKeyboard>)
+                Ok(Box::new(EnigoKeyboard::with_prompt(prompt)?) as Box<dyn VirtualKeyboard>)
             })
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(Box::new(EnigoKeyboard::new()?))
+        Ok(Box::new(EnigoKeyboard::with_prompt(prompt)?))
     }
 }
 
@@ -228,8 +234,19 @@ pub struct EnigoKeyboard {
 
 impl EnigoKeyboard {
     pub fn new() -> Result<Self> {
-        let enigo = Enigo::new(&Settings::default())
-            .context("Failed to initialize enigo keyboard controller")?;
+        Self::with_prompt(true)
+    }
+
+    pub fn with_prompt(prompt: bool) -> Result<Self> {
+        let settings = Settings {
+            open_prompt_to_get_permissions: prompt,
+            ..Settings::default()
+        };
+        let enigo = Enigo::new(&settings).context(if cfg!(target_os = "macos") {
+            "eaRS has no Accessibility permission to type into other apps"
+        } else {
+            "Failed to initialize enigo keyboard controller"
+        })?;
         Ok(Self { enigo })
     }
 }

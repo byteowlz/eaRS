@@ -98,6 +98,14 @@ struct AutoPauseSession {
     supported: bool,
     capabilities_known: bool,
     capture_generation: Option<u64>,
+    /// `Shared::cancel_epoch` when the current capture began: a cancel at any
+    /// point before its release fences the release's finalization.
+    capture_cancel_epoch: u64,
+    /// The server accepts `endutterance` (`utterance-end/1`).
+    utterance_end_supported: bool,
+    /// The voiced frame whose following pause was already reported, so one
+    /// pause sends at most one `endutterance`.
+    ended_after_voice: Option<u64>,
     warned: bool,
     frozen: std::collections::VecDeque<Vec<f32>>,
     frozen_samples: usize,
@@ -118,8 +126,8 @@ impl AutoPauseSession {
     fn set_idle_ms(&mut self, idle_ms: u32) -> Result<()> {
         super::auto_pause::validate_idle_ms(idle_ms)?;
         match &mut self.runtime {
-            Some(auto) => auto.control.set_idle_ms(idle_ms),
-            None => anyhow::bail!(
+            Some(auto) if auto.pauses_on_silence() => auto.control.set_idle_ms(idle_ms),
+            _ => anyhow::bail!(
                 "auto-pause was off when eaRS started; the new pause time applies after restart"
             ),
         }
@@ -128,6 +136,12 @@ impl AutoPauseSession {
         self.runtime
             .as_ref()
             .is_some_and(|auto| auto.control.draining())
+    }
+    /// Configured auto-pause (silence pauses), not release-only finalization.
+    fn pauses_on_silence(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(super::auto_pause::AutoPause::pauses_on_silence)
     }
     fn accepts(&self, generation: u64) -> bool {
         if let Some(pause) = &self.local_pause {
@@ -254,6 +268,10 @@ pub(crate) async fn run(
         alias: alias_for_url(&url, &config),
         url: url.clone(),
         latency_ms: None,
+        engine: None,
+        languages: Vec::new(),
+        language: None,
+        engines: Vec::new(),
     };
     shared.emit(DictationEvent::Backend(backend.clone()));
 
@@ -288,6 +306,12 @@ pub(crate) async fn run(
             return Err(err);
         }
     };
+    // Missing typing permission no longer stops the engine: report it and keep
+    // shortcuts, wake and recognition running (trx-k7yt.1).
+    if let Some(message) = inserter.take_insertion_problem() {
+        eprintln!("warning: {message}");
+        shared.emit(DictationEvent::Error { message });
+    }
 
     let hotkeys_enabled = options.hotkeys.unwrap_or(config.hotkeys.enable_internal);
     let escape_cancels = options
@@ -484,7 +508,11 @@ impl Engine {
                         state: ConnectionState::Connected,
                         message: None,
                     });
-                    let flow = self.session(ws_stream, audio_rx.clone()).await?;
+                    let flow = self.session(ws_stream, audio_rx.clone()).await;
+                    // The acknowledged engine described the connection that just
+                    // ended. Drop it before any reconnect could inherit it.
+                    self.forget_recognizer_engine();
+                    let flow = flow?;
                     self.shared.emit(DictationEvent::Connection {
                         state: ConnectionState::Disconnected,
                         message: None,
@@ -532,9 +560,20 @@ impl Engine {
         audio_rx: Receiver<Vec<f32>>,
     ) -> Result<Flow> {
         self.auto_pause.supported = false;
+        self.auto_pause.utterance_end_supported = false;
+        self.auto_pause.ended_after_voice = None;
         self.auto_pause.capabilities_known = false;
         self.auto_pause.warned = false;
         self.auto_pause.reset_words();
+        // Without auto-pause, a push-to-talk release still needs the ordered
+        // drain bookkeeping (and the word prefix it reconciles against).
+        if self.auto_pause.runtime.is_none() {
+            self.auto_pause.runtime = Some(super::auto_pause::AutoPause::release_only(
+                &self.config.dictation.auto_pause,
+            ));
+        }
+        // A fresh transport never resumes an older connection's identity.
+        self.forget_recognizer_engine();
         let generation = self.shared.capture_generation();
         if self.shared.is_capturing() {
             if let Some(auto) = &mut self.auto_pause.runtime {
@@ -617,7 +656,7 @@ impl Engine {
             if let Some(flow) = self.poll_commands()? {
                 break flow;
             }
-            if let Some(flow) = self.advance_capture(&audio_rx)? {
+            if let Some(flow) = self.advance_capture(&audio_rx, &mut opus_encoder)? {
                 break flow;
             }
             if let Some(flow) = self.capture_batch(&audio_rx, &mut opus_encoder)? {
@@ -784,6 +823,8 @@ impl Engine {
 
     fn handle_session_message(&mut self, json: &Value) -> Result<Option<Flow>> {
         use super::auto_pause::{Completion, DRAIN_CAPABILITY};
+        // Connection facts, independent of capture generations and pauses.
+        self.observe_language_facts(json);
         if self.auto_pause.local_pause.is_some() {
             return self.handle_pending_finalization(json);
         }
@@ -794,6 +835,14 @@ impl Engine {
         match json.get("type").and_then(Value::as_str) {
             Some("capabilities") => {
                 self.auto_pause.capabilities_known = true;
+                self.auto_pause.utterance_end_supported = json
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|value| value.as_str() == Some(crate::UTTERANCE_END_CAPABILITY))
+                    });
                 self.auto_pause.supported = json
                     .get("features")
                     .and_then(Value::as_array)
@@ -976,6 +1025,32 @@ impl Engine {
                     self.shared.set_capturing(false);
                 }
             }
+            DictationCommand::SetSpeakerTrial(on) => {
+                let speaker = &self.config.dictation.wake.speaker;
+                let refusal = if !on {
+                    None
+                } else if self.shared.is_capturing() {
+                    Some("Stop dictation before testing")
+                } else if !self.config.dictation.wake.active() {
+                    Some("Turn on wake listening to test the speaker")
+                } else if !speaker.command.is_empty()
+                    || speaker
+                        .local
+                        .as_ref()
+                        .is_none_or(|local| local.voice_ids.is_empty())
+                {
+                    Some("Select an enrolled speaker first")
+                } else {
+                    None
+                };
+                self.shared.set_speaker_trial(on && refusal.is_none());
+                self.shared.emit(DictationEvent::SpeakerTrial(
+                    super::wake_speaker::trial::TrialEvent::State {
+                        active: on && refusal.is_none(),
+                        reason: refusal.map(str::to_owned),
+                    },
+                ));
+            }
             DictationCommand::CancelHotkey { generation } => {
                 self.cancel_hotkey_generation(generation)?;
             }
@@ -1038,6 +1113,23 @@ impl Engine {
                 };
                 self.last_profile_eval = None;
                 self.evaluate_profiles(true)?;
+            }
+            DictationCommand::SetEngine(engine) => {
+                // Only what the server itself listed may be requested; the
+                // announcement and the new capabilities follow on the same
+                // connection, and a rejected switch changes nothing here.
+                match engine {
+                    Some(engine) if self.backend.engines.iter().any(|offer| offer.id == engine) => {
+                        self.send_text(
+                            serde_json::json!({"type": "setengine", "engine": engine}).to_string(),
+                        );
+                        self.options.engine = Some(engine);
+                    }
+                    Some(engine) => self.shared.emit(DictationEvent::Error {
+                        message: format!("the connected server did not offer engine {engine}"),
+                    }),
+                    None => {}
+                }
             }
             DictationCommand::SetEscapeCancels(on) => {
                 self.shared.set_escape_cancels(
@@ -1189,6 +1281,7 @@ impl Engine {
         self.auto_pause.capture_generation = Some(self.shared.capture_generation());
         if capturing {
             self.auto_pause.clear_audio();
+            self.auto_pause.capture_cancel_epoch = self.shared.cancel_epoch.load(Ordering::SeqCst);
             if let Some(auto) = &mut self.auto_pause.runtime {
                 auto.start(self.shared.capture_generation());
             }
@@ -1196,7 +1289,10 @@ impl Engine {
             self.utterance.clear();
             let preview = self.inserter.is_preview();
             if let Some(history) = self.history.as_mut().filter(|_| !preview) {
-                history.begin_session();
+                history.begin_clocked_session(
+                    &self.shared.capture_run_id,
+                    self.shared.capture_generation(),
+                );
             }
             self.inserter.begin_session()?;
             self.last_profile_eval = None;
@@ -1280,6 +1376,145 @@ impl Engine {
             self.shared.emit(DictationEvent::Language(lang.clone()));
         }
         self.effective_lang = lang;
+    }
+
+    /// Record the engine id the server acknowledged on the active connection.
+    ///
+    /// Only an explicit acknowledgement moves this value: `enginechanged` for
+    /// an allocation or a switch, or `status.engine` for a query. Nothing here
+    /// is derived from the engine name, and a repeated acknowledgement emits no
+    /// event. The caller is responsible for having cleared the value on a new
+    /// connection, so a stale identity can only be one this server stated.
+    fn observe_recognizer_engine(&mut self, engine: Option<&str>) {
+        let Some(engine) = engine else {
+            return;
+        };
+        if engine.trim().is_empty()
+            || engine.len() > 128
+            || engine.chars().any(char::is_control)
+            || self.backend.engine.as_deref() == Some(engine)
+        {
+            return;
+        }
+        self.backend.engine = Some(engine.to_string());
+        if let Some(history) = self.history.as_mut() {
+            history.set_engine(Some(engine.to_string()));
+        }
+        self.shared
+            .emit(DictationEvent::Backend(self.backend.clone()));
+    }
+
+    /// Record what the connected server states about the active session: the
+    /// engines it loaded (with model labels) and the language it offers and
+    /// confirms. Values are bounded codes and bounded one-line labels; anything
+    /// else is ignored, so a hostile or broken server cannot inject text.
+    fn observe_language_facts(&mut self, json: &Value) {
+        fn code(value: &str) -> bool {
+            (1..=16).contains(&value.len())
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }
+        let changed = match json.get("type").and_then(Value::as_str) {
+            Some("capabilities") => {
+                let languages: Vec<String> = json
+                    .get("languages")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|value| code(value))
+                            .take(256)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let initial = json
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .filter(|value| code(value))
+                    .map(str::to_owned);
+                let engines: Vec<crate::EngineOffer> = json
+                    .get("engines")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|offer| {
+                                let id = offer.get("id").and_then(Value::as_str)?;
+                                if !code(id) {
+                                    return None;
+                                }
+                                let label = offer
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .map(|label| {
+                                        label
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .take(64)
+                                            .collect::<String>()
+                                            .trim()
+                                            .to_string()
+                                    })
+                                    .filter(|label| !label.is_empty())
+                                    .unwrap_or_else(|| id.to_string());
+                                Some(crate::EngineOffer {
+                                    id: id.to_string(),
+                                    label,
+                                })
+                            })
+                            .take(32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let changed = languages != self.backend.languages
+                    || initial != self.backend.language
+                    || engines != self.backend.engines;
+                self.backend.languages = languages;
+                // A new session states its own starting language (or nothing);
+                // an earlier session's confirmation never carries over.
+                self.backend.language = initial;
+                self.backend.engines = engines;
+                changed
+            }
+            Some("languagechanged") => match json.get("lang").and_then(Value::as_str) {
+                Some(lang) if code(lang) && self.backend.language.as_deref() != Some(lang) => {
+                    self.backend.language = Some(lang.to_owned());
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if changed {
+            self.shared
+                .emit(DictationEvent::Backend(self.backend.clone()));
+        }
+    }
+
+    /// Drop the acknowledged engine id, keeping the rest of the backend line.
+    ///
+    /// Used when the transport is replaced: a switch, or a reconnect to the same
+    /// or a different server, must never keep describing the previous session.
+    fn forget_recognizer_engine(&mut self) {
+        let languages = !self.backend.languages.is_empty()
+            || self.backend.language.is_some()
+            || !self.backend.engines.is_empty();
+        self.backend.languages.clear();
+        self.backend.language = None;
+        self.backend.engines.clear();
+        if self.backend.engine.take().is_some() {
+            if let Some(history) = self.history.as_mut() {
+                history.set_engine(None);
+            }
+            self.shared
+                .emit(DictationEvent::Backend(self.backend.clone()));
+        } else if languages {
+            self.shared
+                .emit(DictationEvent::Backend(self.backend.clone()));
+        }
     }
 
     /// Re-evaluate the active profile. Cheap when called often: frontmost
@@ -1379,13 +1614,10 @@ impl Engine {
                     self.on_final(text)?;
                 }
             }
-            "enginechanged" => {
-                if let (Some(history), Some(engine)) = (
-                    self.history.as_mut(),
-                    json.get("engine").and_then(|v| v.as_str()),
-                ) {
-                    history.set_engine(Some(engine.to_string()));
-                }
+            // An explicit change acknowledgement or status may state identity.
+            // A missing field on older servers cannot erase a known engine.
+            "enginechanged" | "status" => {
+                self.observe_recognizer_engine(json.get("engine").and_then(Value::as_str));
             }
             "error" => {
                 let message = json
@@ -1478,6 +1710,14 @@ impl Engine {
             history.note_inserted(&text);
         }
         self.shared.emit(DictationEvent::Typed { text });
+        self.report_insertion_problem();
+    }
+
+    fn report_insertion_problem(&self) {
+        if let Some(message) = self.inserter.take_insertion_problem() {
+            eprintln!("warning: {message}");
+            self.shared.emit(DictationEvent::Error { message });
+        }
     }
 
     fn discard_history(&mut self) {
@@ -1675,6 +1915,14 @@ mod local_pause_tests;
 #[cfg(all(test, feature = "client-vad"))]
 #[path = "engine_auto_pause_progress_tests.rs"]
 mod auto_pause_progress_tests;
+
+#[cfg(all(test, feature = "client-vad"))]
+#[path = "engine_release_tests.rs"]
+mod release_tests;
+
+#[cfg(test)]
+#[path = "engine_recognizer_tests.rs"]
+mod recognizer_tests;
 
 #[cfg(test)]
 #[path = "engine_test_capture_tests.rs"]

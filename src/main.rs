@@ -1,8 +1,11 @@
+mod management_cli;
+#[cfg(feature = "speaker-fastdiar")]
+mod speaker_cli;
 mod speaker_probe_cli;
 mod wake_cli;
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use crossbeam_channel::unbounded;
 use ears::{
     TranscriptionOptions, WebSocketMessage, WordTimestamp, audio,
@@ -67,6 +70,10 @@ enum Commands {
     /// Wake phrases: list published heads, install them, bind a phrase to an action.
     #[command(subcommand)]
     Wake(wake_cli::WakeCommand),
+    /// Explicit local speaker enrollment, wake annotation setup and WAV probes. No filtering.
+    #[cfg(feature = "speaker-fastdiar")]
+    #[command(subcommand)]
+    Speaker(speaker_cli::SpeakerCommand),
     /// List and download transcribe.cpp models.
     #[cfg(feature = "transcribe-cpp")]
     #[command(subcommand)]
@@ -99,6 +106,8 @@ enum ServerCommand {
     Restart(ServerStartArgs),
     Stop,
     Status,
+    /// Pair clients and use the separate optional management API.
+    Management(management_cli::ManagementArgs),
     #[command(hide = true)]
     Run(ServerStartArgs),
 }
@@ -194,6 +203,8 @@ enum ProfileCommand {
     Remove(ProfileNameArgs),
     #[command(about = "Show the frontmost application and the profile it resolves to")]
     Test(ProfileTestArgs),
+    #[command(about = "Print instructions an agent can follow to create profiles for you")]
+    Prompt,
 }
 
 #[derive(Args)]
@@ -335,13 +346,10 @@ struct ServerStartArgs {
     #[arg(long)]
     bind: Option<String>,
 
-    /// Select default STT engine
-    #[arg(long, value_enum, default_value = "kyutai")]
-    engine: EngineArg,
-
-    /// Hugging Face repository containing the Kyutai model
-    #[arg(long, default_value = "kyutai/stt-1b-en_fr-candle")]
-    hf_repo: String,
+    /// Select default STT engine (parakeet-rs when this build includes it,
+    /// else moonshine)
+    #[arg(long, value_enum)]
+    engine: Option<EngineArg>,
 
     /// Force CPU execution instead of GPU/Metal
     #[arg(long, default_value_t = false)]
@@ -363,16 +371,16 @@ struct ServerStartArgs {
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
 
-    /// Also load the Kyutai model when another engine is the default, so
-    /// clients can switch to it. Kyutai is always loaded when it is the default.
-    #[arg(long, default_value_t = false)]
-    with_kyutai: bool,
-
-    /// Local Moonshine Tiny Streaming ORT bundle, including a fine-tuned
+    /// Local Moonshine Tiny or Small Streaming ORT bundle, including a fine-tuned
     /// decoder export. Unset downloads the public German base into HF_HOME/moonshine.
     #[cfg(feature = "moonshine")]
     #[arg(long)]
     moonshine_model: Option<String>,
+
+    /// Experimentally boost quiet Moonshine input before boundary detection.
+    #[cfg(feature = "moonshine")]
+    #[arg(long)]
+    moonshine_adaptive_gain: bool,
 
     /// parakeet-rs (Nemotron) model directory containing encoder.onnx,
     /// decoder_joint.onnx, tokenizer.model. Enables `--engine parakeet-rs`.
@@ -384,6 +392,36 @@ struct ServerStartArgs {
     #[cfg(feature = "parakeet-rs")]
     #[arg(long)]
     parakeet_rs_lang: Option<String>,
+
+    /// parakeet-rs: ONNX Runtime intra-op threads for the shared Nemotron
+    /// sessions (0 = engine default 4). Raises real-time capacity on
+    /// many-core hosts.
+    #[cfg(feature = "parakeet-rs")]
+    #[arg(long)]
+    parakeet_rs_threads: Option<usize>,
+
+    /// Parakeet-TDT 0.6B v3 model directory (encoder-model.onnx, decoder_joint-model.onnx,
+    /// vocab.txt). Enables `--engine parakeet-tdt`; unset with that engine downloads the
+    /// pinned ONNX export into the HF cache.
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_model: Option<String>,
+
+    /// Parakeet-TDT: new audio between interim re-decodes of the current utterance
+    /// (0 disables interims). Default from [parakeet_tdt], else 1000.
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_interim_ms: Option<u64>,
+
+    /// Parakeet-TDT: independent model copies, i.e. utterances decoded at once.
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_instances: Option<usize>,
+
+    /// Parakeet-TDT: ONNX Runtime intra-op threads per model copy (0 = default 4).
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_threads: Option<usize>,
 
     /// transcribe.cpp streaming GGUF model path. Enables `--engine transcribe-cpp`.
     #[cfg(feature = "transcribe-cpp")]
@@ -400,20 +438,30 @@ impl Default for ServerStartArgs {
     fn default() -> Self {
         Self {
             bind: None,
-            engine: EngineArg::Kyutai,
-            hf_repo: "kyutai/stt-1b-en_fr-candle".to_string(),
+            engine: None,
             cpu: false,
             timestamps: false,
             vad: false,
             boundary_vad_hangover_ms: 300,
             max_sessions: 8,
-            with_kyutai: false,
             #[cfg(feature = "moonshine")]
             moonshine_model: None,
+            #[cfg(feature = "moonshine")]
+            moonshine_adaptive_gain: false,
             #[cfg(feature = "parakeet-rs")]
             parakeet_rs_model: None,
             #[cfg(feature = "parakeet-rs")]
             parakeet_rs_lang: None,
+            #[cfg(feature = "parakeet-rs")]
+            parakeet_rs_threads: None,
+            #[cfg(feature = "parakeet-tdt")]
+            parakeet_tdt_model: None,
+            #[cfg(feature = "parakeet-tdt")]
+            parakeet_tdt_interim_ms: None,
+            #[cfg(feature = "parakeet-tdt")]
+            parakeet_tdt_instances: None,
+            #[cfg(feature = "parakeet-tdt")]
+            parakeet_tdt_threads: None,
             #[cfg(feature = "transcribe-cpp")]
             transcribe_cpp_model: None,
             #[cfg(feature = "transcribe-cpp")]
@@ -473,6 +521,8 @@ async fn main() -> Result<()> {
             wake_cli::handle(wake_cmd)?;
             return Ok(());
         }
+        #[cfg(feature = "speaker-fastdiar")]
+        Some(Commands::Speaker(command)) => return speaker_cli::handle(command),
         #[cfg(feature = "transcribe-cpp")]
         Some(Commands::Models(models_cmd)) => {
             handle_models_command(models_cmd)?;
@@ -489,7 +539,8 @@ async fn handle_server_command(command: ServerCommand) -> Result<()> {
         ServerCommand::Start(args) => start_server(args),
         ServerCommand::Restart(args) => restart_server(args),
         ServerCommand::Stop => stop_server(),
-        ServerCommand::Status => check_server_status(),
+        ServerCommand::Status => check_server_status().await,
+        ServerCommand::Management(args) => management_cli::run(args).await,
         ServerCommand::Run(args) => run_server(args).await,
     }
 }
@@ -721,6 +772,10 @@ fn handle_profile_command(command: ProfileCommand) -> Result<()> {
     use ears::profiles::profiles_path;
 
     match command {
+        ProfileCommand::Prompt => {
+            print!("{}", ears::profiles::agent_prompt(&profiles_path()));
+            Ok(())
+        }
         ProfileCommand::List => {
             let config = ProfilesConfig::load()?;
             println!("Profiles: {}", profiles_path().display());
@@ -928,7 +983,7 @@ fn start_server(args: ServerStartArgs) -> Result<()> {
     Ok(())
 }
 
-fn check_server_status() -> Result<()> {
+async fn check_server_status() -> Result<()> {
     let config = AppConfig::load()?;
 
     match server::read_pid_file()? {
@@ -941,6 +996,28 @@ fn check_server_status() -> Result<()> {
                         "server is accepting connections on port {}",
                         config.server.websocket_port
                     );
+                    let (engine, offers) = probe_server_engines(config.server.websocket_port).await;
+                    if let Some(engine) = engine.as_deref() {
+                        let label = offers
+                            .iter()
+                            .find(|(id, _)| id == engine)
+                            .and_then(|(_, label)| label.as_deref());
+                        match label {
+                            Some(label) => println!("engine: {engine} (model: {label})"),
+                            None => println!("engine: {engine}"),
+                        }
+                    }
+                    if !offers.is_empty() {
+                        let list = offers
+                            .iter()
+                            .map(|(id, label)| match label {
+                                Some(label) => format!("{id} ({label})"),
+                                None => id.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        println!("available engines: {list}");
+                    }
                 } else {
                     println!(
                         "server process exists but not accepting connections (may be loading model)"
@@ -956,6 +1033,75 @@ fn check_server_status() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// One engine a status probe saw: id, and the model label when advertised.
+type EngineSummary = (String, Option<String>);
+
+/// Fold one server message into the status probe's summary. Engine ids come
+/// from `status`, the loaded engines and their model labels from
+/// `capabilities`; older servers send neither and the summary stays empty.
+fn fold_server_message(
+    value: &serde_json::Value,
+    engine: &mut Option<String>,
+    offers: &mut Vec<EngineSummary>,
+) {
+    match value["type"].as_str() {
+        Some("status") => {
+            if let Some(engine_id) = value["engine"].as_str() {
+                *engine = Some(engine_id.to_owned());
+            }
+        }
+        Some("capabilities") => {
+            if let Some(list) = value["engines"].as_array() {
+                *offers = list
+                    .iter()
+                    .filter_map(|offer| {
+                        let id = offer["id"].as_str()?.to_owned();
+                        let label = offer["label"].as_str().map(str::to_owned);
+                        Some((id, label))
+                    })
+                    .collect();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ask the running server what it actually loaded. The server announces its
+/// engines on every connection; `getstatus` names the session's engine. A
+/// probe must never hang status on a wedged server, hence the hard deadline.
+async fn probe_server_engines(port: u16) -> (Option<String>, Vec<EngineSummary>) {
+    let probe = async {
+        use futures::{SinkExt, StreamExt};
+        let (mut client, _) = connect_async(format!("ws://127.0.0.1:{port}/")).await?;
+        client
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                r#"{"type":"getstatus"}"#,
+            ))
+            .await?;
+        let mut engine = None;
+        let mut offers = Vec::new();
+        while engine.is_none() || offers.is_empty() {
+            let received =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.next()).await;
+            let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) = received else {
+                break;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            fold_server_message(&value, &mut engine, &mut offers);
+            if engine.is_some() && !offers.is_empty() {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>((engine, offers))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+        Ok(summary) => summary.unwrap_or_else(|_| (None, Vec::new())),
+        Err(_) => (None, Vec::new()),
+    }
 }
 
 fn restart_server(args: ServerStartArgs) -> Result<()> {
@@ -1067,8 +1213,9 @@ fn append_server_args(cmd: &mut ProcessCommand, args: &ServerStartArgs) {
     if let Some(bind) = &args.bind {
         cmd.arg("--bind").arg(bind);
     }
-    cmd.arg("--engine")
-        .arg(args.engine.to_possible_value().unwrap().get_name());
+    if let Some(engine) = args.engine {
+        cmd.arg("--engine").arg(engine.as_str());
+    }
     if args.cpu {
         cmd.arg("--cpu");
     }
@@ -1081,11 +1228,9 @@ fn append_server_args(cmd: &mut ProcessCommand, args: &ServerStartArgs) {
     cmd.arg("--boundary-vad-hangover-ms")
         .arg(args.boundary_vad_hangover_ms.to_string());
     cmd.arg("--max-sessions").arg(args.max_sessions.to_string());
-    if args.with_kyutai {
-        cmd.arg("--with-kyutai");
-    }
-    if args.hf_repo != "kyutai/stt-1b-en_fr-candle" {
-        cmd.arg("--hf-repo").arg(&args.hf_repo);
+    #[cfg(feature = "moonshine")]
+    if args.moonshine_adaptive_gain {
+        cmd.arg("--moonshine-adaptive-gain");
     }
     #[cfg(feature = "moonshine")]
     if let Some(model) = &args.moonshine_model {
@@ -1098,6 +1243,24 @@ fn append_server_args(cmd: &mut ProcessCommand, args: &ServerStartArgs) {
         }
         if let Some(lang) = &args.parakeet_rs_lang {
             cmd.arg("--parakeet-rs-lang").arg(lang);
+        }
+        if let Some(n) = args.parakeet_rs_threads {
+            cmd.arg("--parakeet-rs-threads").arg(n.to_string());
+        }
+    }
+    #[cfg(feature = "parakeet-tdt")]
+    {
+        if let Some(model) = &args.parakeet_tdt_model {
+            cmd.arg("--parakeet-tdt-model").arg(model);
+        }
+        if let Some(ms) = args.parakeet_tdt_interim_ms {
+            cmd.arg("--parakeet-tdt-interim-ms").arg(ms.to_string());
+        }
+        if let Some(n) = args.parakeet_tdt_instances {
+            cmd.arg("--parakeet-tdt-instances").arg(n.to_string());
+        }
+        if let Some(n) = args.parakeet_tdt_threads {
+            cmd.arg("--parakeet-tdt-threads").arg(n.to_string());
         }
     }
     #[cfg(feature = "transcribe-cpp")]
@@ -1112,6 +1275,8 @@ fn append_server_args(cmd: &mut ProcessCommand, args: &ServerStartArgs) {
 }
 
 fn build_server_options(args: &ServerStartArgs) -> Result<server::ServerOptions> {
+    // Before touching config: an engine-less build must fail without side effects.
+    let default_engine = EngineArg::default_engine(args.engine)?;
     let config = AppConfig::load()?;
 
     let bind_addr = args
@@ -1126,14 +1291,14 @@ fn build_server_options(args: &ServerStartArgs) -> Result<server::ServerOptions>
 
     Ok(server::ServerOptions {
         bind_addr,
-        hf_repo: args.hf_repo.clone(),
         cpu: args.cpu,
         transcription,
         max_parallel_sessions: args.max_sessions.max(1),
         enable_listener_mode: config.server.enable_listener_mode,
         listener_tokens: config.server.listener_tokens.clone(),
-        default_engine: args.engine,
-        with_kyutai: args.with_kyutai,
+        default_engine,
+        #[cfg(feature = "moonshine")]
+        moonshine_adaptive_gain: args.moonshine_adaptive_gain,
         #[cfg(feature = "moonshine")]
         moonshine_model_dir: args
             .moonshine_model
@@ -1151,6 +1316,18 @@ fn build_server_options(args: &ServerStartArgs) -> Result<server::ServerOptions>
             .parakeet_rs_lang
             .clone()
             .or_else(|| Some(config.parakeet_rs.language.clone())),
+        #[cfg(feature = "parakeet-rs")]
+        parakeet_rs_threads: args
+            .parakeet_rs_threads
+            .unwrap_or(config.parakeet_rs.threads),
+        #[cfg(feature = "parakeet-tdt")]
+        parakeet_tdt: server::parakeet_tdt_options(
+            &config.parakeet_tdt,
+            args.parakeet_tdt_model.as_deref(),
+            args.parakeet_tdt_interim_ms,
+            args.parakeet_tdt_instances,
+            args.parakeet_tdt_threads,
+        ),
         #[cfg(feature = "transcribe-cpp")]
         transcribe_cpp_model: args
             .transcribe_cpp_model
@@ -1634,6 +1811,8 @@ fn encode_chunk(chunk: &[f32]) -> Vec<u8> {
 }
 
 fn spawn_server_process(args: &ServerStartArgs) -> Result<u32> {
+    // Fail here, not in a detached child whose log nobody reads.
+    EngineArg::default_engine(args.engine)?;
     if let Some(pid) = server::read_pid_file()? {
         if server::is_process_alive(pid) {
             return Err(anyhow!("ears server already running (pid {})", pid));
@@ -1646,8 +1825,8 @@ fn spawn_server_process(args: &ServerStartArgs) -> Result<u32> {
     append_server_args(&mut cmd, args);
     cmd.stdin(Stdio::null());
 
-    // Capture server logs to a file. Without this the parallel engine thread
-    // prints every error to stderr which is then discarded, making engine
+    // Capture server logs to a file. Without this the engine threads
+    // print every error to stderr which is then discarded, making engine
     // stalls completely invisible (see trx-sm3r). Falls back to null if the
     // log file cannot be opened so server startup is never blocked.
     let log_path = get_server_log_file();
@@ -1793,6 +1972,74 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    #[cfg(feature = "moonshine")]
+    #[test]
+    fn server_only_forwards_moonshine_gain_on_request() {
+        for enabled in [false, true] {
+            let args = ServerStartArgs {
+                moonshine_adaptive_gain: enabled,
+                ..Default::default()
+            };
+            let mut cmd = ProcessCommand::new("ears");
+            append_server_args(&mut cmd, &args);
+            assert_eq!(
+                cmd.get_args().any(|arg| arg == "--moonshine-adaptive-gain"),
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn status_probe_folds_status_engine_and_capability_labels() {
+        let mut engine = None;
+        let mut offers = Vec::new();
+        fold_server_message(
+            &serde_json::json!({"type":"enginechanged","engine":"parakeet-rs"}),
+            &mut engine,
+            &mut offers,
+        );
+        // The engine of record comes from status, not from the announcement.
+        assert_eq!(engine, None);
+        fold_server_message(
+            &serde_json::json!({"type":"capabilities","engines":[
+                {"id":"parakeet-rs","label":"nemotron-3.5-asr-streaming-0.6b-onnx"},
+                {"id":"transcribe-cpp","label":"Voxtral-Mini-4B-Realtime-2602-Q8_0"}
+            ]}),
+            &mut engine,
+            &mut offers,
+        );
+        fold_server_message(
+            &serde_json::json!({"type":"status","paused":false,"vad":false,
+                "timestamps":false,"vad_timeout":null,"engine":"parakeet-rs",
+                "engines":[{"id":"parakeet-rs","label":"nemotron-3.5"}]}),
+            &mut engine,
+            &mut offers,
+        );
+        assert_eq!(engine.as_deref(), Some("parakeet-rs"));
+        assert_eq!(
+            offers,
+            vec![
+                (
+                    "parakeet-rs".into(),
+                    Some("nemotron-3.5-asr-streaming-0.6b-onnx".into())
+                ),
+                (
+                    "transcribe-cpp".into(),
+                    Some("Voxtral-Mini-4B-Realtime-2602-Q8_0".into())
+                ),
+            ]
+        );
+        // Unrelated and malformed messages never poison the probe.
+        fold_server_message(
+            &serde_json::json!({"type":"word","word":"x"}),
+            &mut engine,
+            &mut offers,
+        );
+        fold_server_message(&serde_json::json!({}), &mut engine, &mut offers);
+        assert_eq!(engine.as_deref(), Some("parakeet-rs"));
+        assert_eq!(offers.len(), 2);
+    }
+
     #[test]
     fn wait_for_server_ready_detects_listener() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
@@ -1820,44 +2067,57 @@ mod tests {
 
     #[test]
     fn server_restart_accepts_server_start_args() {
-        let cli = Cli::try_parse_from([
-            "ears",
-            "server",
-            "restart",
-            "--engine",
-            "kyutai",
-            "--hf-repo",
-            "example/model",
-            "--max-sessions",
-            "3",
-            "--cpu",
-            "--timestamps",
-        ])
-        .expect("restart should accept server start arguments");
+        let mut argv = vec!["ears", "server", "restart"];
+        let engine = EngineArg::ALL.first().copied();
+        if let Some(engine) = engine {
+            argv.extend(["--engine", engine.as_str()]);
+        }
+        argv.extend(["--max-sessions", "3", "--cpu", "--timestamps"]);
+        let cli = Cli::try_parse_from(argv).expect("restart should accept server start arguments");
 
         let Some(Commands::Server(ServerCommand::Restart(args))) = cli.command else {
             panic!("expected server restart command");
         };
-        assert!(matches!(args.engine, EngineArg::Kyutai));
-        assert_eq!(args.hf_repo, "example/model");
+        assert_eq!(args.engine, engine);
         assert_eq!(args.max_sessions, 3);
         assert!(args.cpu);
         assert!(args.timestamps);
     }
 
     #[test]
+    fn removed_kyutai_server_flags_are_rejected() {
+        for argv in [
+            ["ears", "server", "start", "--engine", "kyutai"].as_slice(),
+            ["ears", "server", "start", "--hf-repo", "example/model"].as_slice(),
+            ["ears", "server", "start", "--with-kyutai"].as_slice(),
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
     fn server_start_args_defaults_match_expected() {
         let args = ServerStartArgs::default();
-        match args.engine {
-            EngineArg::Kyutai => {}
-            #[cfg(feature = "moonshine")]
-            EngineArg::Moonshine => panic!("unexpected default engine"),
-            #[cfg(feature = "parakeet-rs")]
-            EngineArg::ParakeetRs => panic!("unexpected default engine"),
-            #[cfg(feature = "transcribe-cpp")]
-            EngineArg::TranscribeCpp => panic!("unexpected default engine"),
-        }
-        assert_eq!(args.hf_repo, "kyutai/stt-1b-en_fr-candle");
+        assert_eq!(args.engine, None);
+        // Multilingual Nemotron whenever the build has it, else Moonshine,
+        // else a clear error instead of a server that cannot transcribe.
+        #[cfg(feature = "parakeet-rs")]
+        assert_eq!(
+            EngineArg::default_engine(args.engine).unwrap(),
+            EngineArg::ParakeetRs
+        );
+        #[cfg(all(not(feature = "parakeet-rs"), feature = "moonshine"))]
+        assert_eq!(
+            EngineArg::default_engine(args.engine).unwrap(),
+            EngineArg::Moonshine
+        );
+        #[cfg(not(any(feature = "parakeet-rs", feature = "moonshine")))]
+        assert!(EngineArg::default_engine(args.engine).is_err());
+        let cli = Cli::try_parse_from(["ears", "server", "restart"]).unwrap();
+        let Some(Commands::Server(ServerCommand::Restart(parsed))) = cli.command else {
+            panic!("expected server restart command");
+        };
+        assert_eq!(parsed.engine, args.engine, "CLI and struct defaults agree");
         assert_eq!(args.max_sessions, 8);
         assert!(!args.cpu);
         assert!(!args.timestamps);

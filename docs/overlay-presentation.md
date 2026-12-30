@@ -116,6 +116,13 @@ Disabled/no scorer/unscored input does not fabricate zeroes or silence. Stale
 notifies once at expiry so even a stationary Dot repaints at full opacity.
 This is **not** the planned per-frame VAD diagnostic panel or pause-duration editor.
 
+A physical hold-to-talk release hides the live island on the next UI tick,
+without waiting for ASR completion, a check mark, dormant-dot or `linger_ms`.
+The engine records the released capture generation synchronously; a newer
+wake/hold cannot inherit that dismissal. Other stop paths keep their existing
+presentation and configured linger. The passive recording-notch silhouette is
+independent and is not a listening indicator.
+
 Passive previews use a separate, nonactivating, full-click-through popup. Text is
 bounded to the newest 384 Unicode scalar values, with at most three visible native
 wrapped lines and automatic tail scrolling. Nothing is copied, typed, dispatched,

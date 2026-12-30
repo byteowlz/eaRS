@@ -1,22 +1,11 @@
 # eaRS Configuration File
 #:schema https://raw.githubusercontent.com/byteowlz/schemas/refs/heads/main/eaRS/eaRS.config.schema.json
 
-[storage]
-# Model storage directory - "default" uses HuggingFace cache
-model_dir = "default"
-# Reference audio directory for language priming
-ref_audio = "~/.local/share/ears/ref_audio"
-
-[model]
-# Languages to prime on model startup (e.g., ["de", "ja"] to inject German and Japanese audio snippets)
-# This improves transcription accuracy for these languages from the first words
-prime_languages = []
-
 [moonshine]
 # Requires the optional moonshine build feature. Unset uses public German Tiny
 # runtime assets from the official CDN, cached in $HF_HOME/moonshine (the HF
 # training checkpoint has a different format). Explicit local paths never
-# download or fall back; use a native Tiny Streaming ORT export bundle.
+# download or fall back; use a native Tiny or Small Streaming ORT export bundle.
 # model_dir = "~/Models/my-moonshine-export"
 
 [parakeet_rs]
@@ -25,6 +14,19 @@ prime_languages = []
 # model_dir = "~/Models/parakeet-rs/nemotron-3.5-asr-streaming-0.6b-onnx"
 # Default language prompt for multilingual Nemotron. Client --lang overrides this.
 language = "auto"
+
+# Parakeet-TDT 0.6B v3 (--engine parakeet-tdt; feature parakeet-tdt). The model
+# detects the language itself. Unset model_dir downloads the pinned fp32 ONNX
+# export istupakov/parakeet-tdt-0.6b-v3-onnx (~2.5 GB) into the HF cache when it
+# is the default engine; a set model_dir also loads it next to the default.
+[parakeet_tdt]
+# model_dir = "~/Models/parakeet-tdt-0.6b-v3-onnx"
+interim_interval_ms = 1000   # audio between interim re-decodes; 0 disables
+instances = 1                # model copies decoding at the same time
+threads = 0                  # ORT intra-op threads per copy (0 = 4)
+max_utterance_secs = 20.0    # commit older words of longer pause-free speech
+endpoint_silence_ms = 600    # engine endpoint when the client disables boundary VAD
+left_context_secs = 4.0      # committed audio decoded before each utterance (0 = off)
 
 [transcribe_cpp]
 # Streaming transcribe.cpp model (enables --engine transcribe-cpp). Either an
@@ -49,6 +51,26 @@ command = []
 # max_utterance_secs = 120
 # temp_dir = "/tmp"
 
+# Cohere Nano Redux (Apache-2.0), offline host backend; see docs/cohere-redux.md.
+# Requires --features cohere-redux. An empty command disables it.
+[cohere_redux]
+command = []
+
+# Voxtral Realtime (Mistral, Apache-2.0) through the ears-voxtral sidecar
+# (tools/voxtral-sidecar; docs/voxtral.md). Requires --features voxtral. Set
+# `command` to let the server spawn and supervise the sidecar (private socket,
+# random token), or `endpoint` ("unix:/path" or "tcp:host:port") to use one that
+# is already running. Both empty keeps the engine off. The model is never
+# downloaded implicitly: install it with `just voxtral-sidecar-fetch-model`.
+[voxtral]
+command = []
+# command = ["/path/to/eaRS/tools/voxtral-sidecar/.venv/bin/ears-voxtral-sidecar", "serve"]
+# args = ["--delay-ms", "480"]                  # extra sidecar arguments (model, backend, ...)
+# endpoint = "unix:/run/user/1000/ears-voxtral.sock"
+# token_env = "EARS_VOXTRAL_TOKEN"              # shared token for a TCP endpoint
+# startup_timeout_s = 300
+# finish_timeout_s = 8.0
+
 [server]
 # WebSocket server host address (default: local machine "127.0.0.1")
 host = "127.0.0.1"
@@ -66,6 +88,13 @@ listener_tokens = []
 # ]
 # Note: VAD timeout is set per-command-line invocation (--vad-timeout <sec>).
 # ears-auto does not use VAD timeout by default (runs indefinitely until manually stopped).
+
+# Separate HTTPS management: no listener or identity until explicitly enabled.
+[server.management]
+enabled = false
+auth = "paired" # "open" deliberately grants access to every reachable client
+listen = "127.0.0.1:8766"
+# public_url = "https://speech.example.com:8766" # required for wildcard listen
 
 [dictation]
 # input_device = "USB microphone" # omit for system default; exact unique name; Settings switches live
@@ -158,6 +187,7 @@ pause_on_secure_input = true
 enabled = false
 # --report-above makes the detector also report near misses (logged only)
 command = ["waqy", "listen", "--manifest", "/path/to/models/waqy/<release>", "--report-above", "0.3"]
+# backend = "auto"          # auto: a waqy listen command runs in-process (feature wake-native); "process" spawns it
 # min_score = 0.6           # optional floor on top of the detector's own threshold
 # threshold = 0.45          # wake sensitivity (Settings slider, live); lower wakes more easily
 preroll_ms = 1500           # audio before the detection sent after a wake (first words are kept)

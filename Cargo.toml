@@ -2,7 +2,7 @@
 name = "eaRS"
 version = "0.6.1"
 edition = "2024"
-description = "Easy automatic speech recognition library using Kyutai's STT models"
+description = "Easy automatic speech recognition: streaming server, dictation client and desktop UI"
 license = "MIT"
 repository = "https://github.com/byteowlz/eaRS"
 authors = ["Tommy Falkowski"]
@@ -35,6 +35,11 @@ name = "ears-dictation"
 path = "src/bin/ears-dictation.rs"
 
 [[example]]
+name = "speaker-live-spike"
+path = "examples/speaker_live_spike.rs"
+required-features = ["speaker-fastdiar"]
+
+[[example]]
 name = "moonshine-segmentation-compare"
 path = "examples/moonshine_segmentation_compare.rs"
 required-features = ["moonshine"]
@@ -42,20 +47,36 @@ required-features = ["moonshine"]
 [dependencies]
 aho-corasick = "1"
 sha2 = "0.10"
+# Optional-at-runtime management; never starts a listener until explicitly enabled.
+xlatch-wire-auth = { path = "vendor/xlatch-wire-auth" }
+base64 = "0.22"
+ed25519-dalek = "2.2"
+getrandom = "0.3"
+fs2 = "0.4"
+rusqlite = { version = "0.38", features = ["bundled"] }
+axum = "0.8"
+hyper-util = { version = "0.1", features = ["tokio"] }
+axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+x509-parser = "0.18"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # Shared canonical identity/evidence model, pinned to a pushed voqx commit so
 # CI and fresh clones build without a sibling checkout.
-voqx-core = { git = "https://github.com/byteowlz/voqx.git", rev = "36ca757a7f4f5f28bfc2b4ed97cfe63919e5082e" }
-voqx-recognition = { git = "https://github.com/byteowlz/voqx.git", rev = "36ca757a7f4f5f28bfc2b4ed97cfe63919e5082e", optional = true }
+voqx-core = { git = "https://github.com/byteowlz/voqx.git", rev = "d8a61cce9f01f88ecf5c9d3c369256f42b53387f" }
+voqx-recognition = { git = "https://github.com/byteowlz/voqx.git", rev = "d8a61cce9f01f88ecf5c9d3c369256f42b53387f", optional = true, default-features = false }
+# Same FFT resampler already used by kaudio; this adapter explicitly drains its delay.
+rubato = { version = "0.15", optional = true }
+# Already used by voqx's phrase probe; bounded explicit WAV input only.
+hound = { version = "3.5.1", optional = true }
 anyhow = "1.0"
 atty = "0.2"
-candle = { version = "0.9", package = "candle-core" }
-candle-nn = "0.9"
 clap = { version = "4.4.12", features = ["derive"] }
 cpal = "0.16"
 crossbeam-channel = "0.5"
-hf-hub = "0.4.3"
+# Model downloads for the engines that fetch public weights on first start.
+hf-hub = { version = "0.4.3", optional = true }
 kaudio = "0.2.1"
-moshi = "0.6.4"
 # Pin the Rust ONNX Runtime binding expected by parakeet-rs. Its feature must
 # activate this pin: cargo install ignores Cargo.lock unless --locked is passed,
 # and newer ort pre-releases break parakeet-rs's Session::builder() call.
@@ -66,30 +87,21 @@ serde_json = "1.0.115"
 toml = "0.9"
 # Edits config.toml in place for `ears wake bind`, keeping comments.
 toml_edit = "0.25"
+# Shared atomic narrow config edits (CLI and native Settings).
+tempfile = "3"
 dirs = "6.0"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1.0", features = ["full"] }
 tokio-tungstenite = "0.28"
 futures = "0.3"
-indicatif = "0.17.5"
 uuid = { version = "1.0", features = ["v4"] }
 colored = "3.0"
 libc = "0.2"
 rdev = "0.5"
+# In-process wake detection (pure-Rust runtime); public snapshot pinned by commit.
+waqy = { git = "https://github.com/byteowlz/waqy.git", rev = "37e4a64748083c274e88b98173147e3418a01460", optional = true, default-features = false, features = ["tract"] }
 futures-util = "0.3"
 ctrlc = { version = "3.4", features = ["termination"] }
-# cudarc auto-detects CUDA version from the build system (nvcc).
-# Users can override by setting CUDARC_CUDA_VERSION environment variable.
-#
-# Must stay >= 0.19.9: candle-core already requires cudarc ^0.19, and each
-# cudarc release hard-codes the list of CUDA toolkit versions it recognizes.
-# The old `0.17` pin (a) could never unify with candle's 0.19 so both got
-# compiled, and (b) only knows up to CUDA 13.0, so `--features nvidia` failed
-# on newer toolkits (e.g. CUDA 13.3) with "Unsupported cuda toolkit version".
-# 0.19.4 caps at 13.2; 0.19.9 first recognizes 13.3; 0.19.10 adds CUDA 13.4,
-# which an up-to-date Arch toolkit reports ("Unsupported cuda toolkit version: 13.4"
-# came from the build script of 0.19.9). Bump this when a toolkit outruns it.
-cudarc = { version = "0.19.10", optional = true, features = ["cuda-version-from-build-system"] }
 notifica = "3.0.2"
 regex = "1.10"
 arboard = { version = "3.6", default-features = false }
@@ -98,41 +110,40 @@ parakeet-rs = { package = "parakeet-rs", git = "https://github.com/altunenes/par
 # Native Moonshine C API wrapper, with its audio decoder disabled (we use kaudio).
 moonshine-rs = { path = "vendor/moonshine-rs", version = "=0.2.6", optional = true, default-features = false }
 
-# transcribe.cpp GGUF streaming engine. Pinned to the 0.2.3 release (upgraded
-# from 0.1.3: brings ggml 0.20.2, a parakeet buffered-stream tail-loss fix, and
-# proper propagation of C BLAS link metadata). Backend features (metal/cuda)
-# are forwarded from eaRS's `apple`/`nvidia` features.
+# transcribe.cpp GGUF engine. Pinned to the 0.6.0 release (from 0.2.3: adds
+# Cohere Transcribe 2 / 2 Nano and other offline families, which eaRS runs
+# per utterance; `capabilities()` now returns a Result). 0.2.3 brought ggml
+# 0.20.2, a parakeet buffered-stream tail-loss fix and C BLAS link metadata.
+# Backend features (metal/cuda) are forwarded from eaRS's `apple`/`nvidia`.
 # NOTE: on Arch, the build.rs cblas probe is still required — upstream links
 # what find_package(BLAS) returns, which on Arch is the Fortran-only libblas
 # (the C wrappers live in the separate `cblas` package).
-transcribe-cpp = { git = "https://github.com/handy-computer/transcribe.cpp.git", rev = "63a44d9239d610b3908e8a66b384924cd4a77217", optional = true, default-features = false }
+transcribe-cpp = { git = "https://github.com/handy-computer/transcribe.cpp.git", rev = "fcdf11ce393741db1bf7a84c9d3b6d74c6684866", optional = true, default-features = false }
 # `ears models refresh` fetches the maintained catalog.json. Reuses hf-hub's TLS
 # stack (native-tls); already in the tree, so this adds no new transitive cost.
 ureq = { version = "2.12", optional = true }
 
-# Platform-specific sentencepiece configuration
-# All platforms: compile from source (static linking).
 [target.'cfg(target_os = "linux")'.dependencies]
 # enigo's default x11rb backend cannot type on Wayland; the `wayland` feature
 # adds the wlroots virtual-keyboard protocol (Hyprland, sway). uinput is the
 # other route and needs /dev/uinput access.
 enigo = { version = "0.6", default-features = false, features = ["x11rb", "wayland"] }
-sentencepiece = { version = "0.12", features = ["static"] }
 uinput = "0.1"
-# hf-hub's sync (ureq) path uses native-tls -> openssl-sys on Linux. Build
+# hf-hub's sync (ureq) path uses native-tls -> openssl-sys on Linux (engine
+# builds only; client builds do not compile hf-hub). Build
 # OpenSSL from source so cross-compiled release artifacts (cargo-zigbuild) do
 # not depend on a system OpenSSL that isn't present in the cross sysroot.
 openssl = { version = "0.10", features = ["vendored"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 enigo = "0.6"
-sentencepiece = { version = "0.12", features = ["static"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Listen for physical hotkey events without rdev's HIToolbox text translation.
 core-foundation = "0.10"
 core-graphics = "0.25"
 # Frontmost-app detection for context profiles (NSWorkspace + AX window title).
+objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", features = ["NSString", "NSURL"] }
 objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFString"] }
@@ -141,35 +152,53 @@ objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFString"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
 
 [features]
-default = ["wake-models"]
+# parakeet-rs is default so a plain `cargo build`/`cargo install` yields a server
+# that transcribes out of the box (multilingual Nemotron, ORT loaded at runtime).
+# Desktop client releases build with --no-default-features and add only client
+# features; ears-ui depends on eaRS with default-features = false for the same reason.
+default = ["wake-models", "wake-native", "parakeet-rs", "parakeet-tdt"]
 # `ears wake catalog/install`: download published wake heads (verified by sha256).
 wake-models = ["dep:ureq"]
-cudnn = ["candle/cudnn", "candle-nn/cudnn"]
+# Run waqy releases in-process instead of spawning `waqy listen` (works in app bundles).
+wake-native = ["dep:waqy"]
 hooks = []
 # Opt-in evidence adapter only; never loads models/profiles automatically.
-speaker-voqx = ["dep:voqx-recognition"]
+speaker-voqx = ["dep:voqx-recognition", "voqx-recognition/wespeaker"]
+# FASTDIAR caller-selected phrase/window spans; no WeSpeaker/OpenBLAS.
+speaker-fastdiar = ["dep:voqx-recognition", "voqx-recognition/fastdiar", "voqx-recognition/registry", "dep:rubato", "dep:hound", "dep:ort", "ort/api-24"]
 # Optional client-side Silero inference; models are explicit local artifacts.
 client-vad = ["dep:ort", "ort/api-24"]
 
 # Engines
 # parakeet-rs Nemotron streaming engine (ort 2.0.0-rc.12). Activate the exact
 # ort pin as well as parakeet-rs.
-# Dynamic ORT avoids symbol collisions with eaRS's statically linked
-# SentencePiece protobuf-lite. The server locates ORT at runtime; override
+# ORT is loaded dynamically: the server locates it at runtime; override
 # discovery with ORT_DYLIB_PATH.
-parakeet-rs = ["dep:parakeet-rs", "dep:ort", "parakeet-rs/cpu", "parakeet-rs/load-dynamic"]
+parakeet-rs = ["dep:parakeet-rs", "dep:ort", "dep:hf-hub", "parakeet-rs/cpu", "parakeet-rs/load-dynamic"]
+# Parakeet-TDT 0.6B v3 utterance engine (multilingual, automatic language) on the
+# same parakeet-rs crate and dynamically loaded ORT; no extra dependencies. The
+# weak `?/` forms keep it from switching on the Nemotron `parakeet-rs` feature.
+parakeet-tdt = ["dep:parakeet-rs", "dep:ort", "dep:hf-hub", "parakeet-rs?/cpu", "parakeet-rs?/load-dynamic"]
 # transcribe.cpp GGUF engine (streaming multitalker/nemotron models).
 # CPU-only by default; combine with `metal`/`cuda` for GPU compute.
-transcribe-cpp = ["dep:transcribe-cpp", "dep:ureq"]
+transcribe-cpp = ["dep:transcribe-cpp", "dep:ureq", "dep:hf-hub"]
 # Native CPU streaming; model defaults to cached German Tiny, or a local ORT export.
-moonshine = ["dep:moonshine-rs", "dep:ureq"]
+moonshine = ["dep:moonshine-rs", "dep:ureq", "dep:hf-hub"]
 # Parakeet Ultra via an operator-provided Python runtime (safetensors model,
 # no ONNX); eaRS buffers one utterance per request and shells out.
 parakeet-ultra = []
+# Experimental local CPU reference worker (Unix subprocess socket).
+cohere-redux = []
+# Pinned English predictive ASR worker, explicitly installed on Unix.
+earlybird = []
+# Voxtral Realtime via the local ears-voxtral sidecar (tools/voxtral-sidecar:
+# MLX on Apple Silicon, vLLM adapter on NVIDIA). No extra Rust dependencies.
+voxtral = []
 
 # Acceleration (shared flags)
-nvidia = ["dep:cudarc", "candle/cuda", "candle-nn/cuda", "transcribe-cpp?/cuda", "parakeet-rs?/cuda"]
-apple = ["candle/metal", "candle-nn/metal", "transcribe-cpp?/metal"]
+# Forwarded to the engines that have a GPU backend; no effect on others.
+nvidia = ["transcribe-cpp?/cuda", "parakeet-rs?/cuda"]
+apple = ["transcribe-cpp?/metal"]
 amd = []
 directml = []
 
@@ -192,4 +221,3 @@ lto = "thin"
 [patch.crates-io]
 # Keep the repaired native runtime in ordinary builds, not a sibling checkout.
 moonshine-sys = { path = "vendor/moonshine-sys" }
-sentencepiece-sys = { path = "vendor/sentencepiece-sys" }

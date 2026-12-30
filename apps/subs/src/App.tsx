@@ -46,7 +46,7 @@ function App() {
   const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([])
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('')
   const [subsStyle, setSubsStyle] = useState<SubsStyle>({ border_radius: 5, border_thickness: 1 })
-  const [engine, setEngine] = useState<'kyutai' | 'parakeet-rs'>('kyutai')
+  const [engine, setEngine] = useState<'parakeet-rs' | 'moonshine'>('parakeet-rs')
   
   // Listener mode settings
   const [listenerMode, setListenerMode] = useState(false)
@@ -240,7 +240,7 @@ function App() {
             break
           case 'enginechanged':
             if (message.engine) {
-              setEngine(message.engine as 'kyutai' | 'parakeet-rs')
+              setEngine(message.engine as 'parakeet-rs' | 'moonshine')
             }
             break
         }
@@ -312,7 +312,7 @@ function App() {
     }
   }
 
-  const handleEngineChange = (value: 'kyutai' | 'parakeet-rs') => {
+  const handleEngineChange = (value: 'parakeet-rs' | 'moonshine') => {
     setEngine(value)
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'setengine', engine: value }))
@@ -565,19 +565,19 @@ function App() {
                 <Label htmlFor="engine">Engine</Label>
                 <Select
                   value={engine}
-                  onValueChange={(value) => handleEngineChange(value as 'kyutai' | 'parakeet-rs')}
+                  onValueChange={(value) => handleEngineChange(value as 'parakeet-rs' | 'moonshine')}
                   disabled={listenerMode}
                 >
                   <SelectTrigger id="engine" className="bg-white/10 border-white/20">
                     <SelectValue placeholder="Select engine" />
                   </SelectTrigger>
                   <SelectContent className="bg-black/95 border-white/20">
-                    <SelectItem value="kyutai">Kyutai</SelectItem>
                     <SelectItem value="parakeet-rs">Nemotron</SelectItem>
+                    <SelectItem value="moonshine">Moonshine</SelectItem>
                   </SelectContent>
                 </Select>
                 <p className="text-xs text-white/50">
-                  Choose transcription engine (Nemotron requires server build with `parakeet-rs` feature).
+                  Choose transcription engine (Moonshine requires a server build with the `moonshine` feature).
                 </p>
               </div>
             </div>

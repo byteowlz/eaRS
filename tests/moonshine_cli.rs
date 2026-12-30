@@ -70,6 +70,7 @@ fn all_entry_points_expose_moonshine_and_server_model_selection() {
         assert!(help.contains("moonshine"), "{help}");
         if !binary.ends_with("ears-dictation") {
             assert!(help.contains("--moonshine-model"), "{help}");
+            assert!(help.contains("--moonshine-adaptive-gain"), "{help}");
         }
     }
 }

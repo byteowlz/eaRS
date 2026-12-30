@@ -26,15 +26,13 @@ switch ($platform_choice) {
 # Engine selection
 Write-Host ""
 Write-Host "Select additional speech recognition engine:"
-Write-Host "(Kyutai moshi is always enabled)"
+Write-Host "(parakeet-rs Nemotron is always enabled)"
 Write-Host "  1) none"
 Write-Host "  2) transcribe-cpp (GGUF)"
-Write-Host "  3) parakeet-rs (Nemotron)"
-$engine_choice = Read-Host "Enter choice [1-3]"
+$engine_choice = Read-Host "Enter choice [1-2]"
 
 switch ($engine_choice) {
     "2" { $FEATURES += "transcribe-cpp" }
-    "3" { $FEATURES += "parakeet-rs" }
 }
 
 # Hooks selection
@@ -48,7 +46,7 @@ if ($hooks_choice -match "^[Yy]$") {
 if ($FEATURES.Count -eq 0) {
     $FEATURE_FLAG = @()
     Write-Host ""
-    Write-Host "Building with default features (CPU, moshi)..."
+    Write-Host "Building with default features (CPU, parakeet-rs)..."
 } else {
     $FEATURE_STRING = $FEATURES -join ","
     $FEATURE_FLAG = @("--features", $FEATURE_STRING)

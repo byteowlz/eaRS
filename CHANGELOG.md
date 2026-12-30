@@ -1,5 +1,144 @@
 # Changelog
 
+## Unreleased
+
+- The browser SDK adds an opt-in TinyASR streaming provider for eight languages.
+  It can select a language per utterance and load the matching pack on demand.
+  The offline TinyLID build now verifies the Apache 2.0 source license alongside
+  its existing source digest. See the [staging instructions](packages/browser/README.md#local-tinyasr-streaming).
+
+- Browser Moonshine 0.1.5-ears.2 caps shared WebAssembly memory at 512 MiB for
+  Tiny and 768 MiB for Small to reduce mobile allocation failures. Restage under
+  a fresh URL. The native runtime, archive, WASM and model weights are unchanged.
+
+### Wake endpoint measurement diagnostics (trx-x6q1.1)
+
+- Links existing retained client-VAD clips to live wake detections using opaque
+  run/generation and exact source/history clock origins. No additional capture,
+  audio logging, trimming, model or recording-default changes.
+- Adds a read-only endpoint report with explicit reviewed labels/uncertainty;
+  old or mismatched clocks are unavailable, not guessed from transcript arrival.
+- Serializes complete concurrent wake/speaker log rows before append. Wake tests
+  now wait for actual event consumption rather than fixed scheduling sleeps.
+  See `docs/wake-timing.md` for the bounded measurement protocol.
+
+### transcribe.cpp ordered drain and cancellation (trx-vfq5.10)
+
+- The transcribe.cpp engine (Voxtral Realtime and streaming GGUFs such as
+  Nemotron/Parakeet) now advertises `dictation-drain/1`: audio, language,
+  boundary, stop and drain share one bounded FIFO, so a drain runs only after
+  every accepted chunk, emits the session's cumulative `Final` and then the
+  matching `drained`. Auto-pause finalization therefore works against a
+  transcribe.cpp server instead of falling back to legacy stop.
+- Its worker polls session cancellation between feeds and drops the native
+  stream without a Final or ACK when the client leaves, releasing the model's
+  compute permit immediately (the old unbounded channels are now one bounded
+  queue with an explicit error instead of a silent drop).
+- The session loop is behind a small stream seam, so drain ordering,
+  cumulative text and cancellation are proven with a deterministic stream and
+  no GGUF model.
+
+### Engine selection in Settings (trx-vfq5.5)
+
+- `capabilities` now carries `engines`: every engine the running server process
+  loaded, in CLI listing order, each with a short label for its configured model
+  (the loaded model directory or file name, so a fine-tuned Moonshine export is
+  distinguishable from the public base). Nothing that is not loaded is listed,
+  and an engine the server never listed is refused with `error`.
+- Settings' Engine field becomes a selector only when the connected server
+  lists more than one engine; one engine stays a readout, and no key is shown
+  that could not act. A switch is per-session (`setengine`, confirmed by
+  `enginechanged`; the previous session finalizes first), is requested only for
+  an engine the server listed, and is persisted to `ui.toml` as
+  `dictation.engine` for the next start. `ears-dictation --engine` remains the
+  CLI equivalent.
+- The Model field now shows the acknowledged engine's model label where the
+  server states one that says more than the engine id, instead of always
+  "Not reported".
+- Loading more than one engine on one server is config-driven and unchanged:
+  the default engine plus any engine whose model is configured
+  (`[moonshine].model_dir`, `[parakeet_tdt].model_dir`,
+  `[transcribe_cpp].model_path`, `[voxtral]`, `[parakeet_ultra]`).
+
+### Server session lifecycle (trx-vfq5.2)
+
+- Disconnecting clients cancel their sessions: parakeet-rs and Moonshine
+  discard queued audio instead of decoding it, so session permits are free
+  within one in-flight chunk and new connections are served (trx-tf91.2).
+- A client that leaves while its drain or stop is still being finalized also
+  cancels the work instead of holding the session until the 10 s deadline.
+- A full engine audio queue now returns an explicit "engine overloaded" error
+  and cancels the stream, never a Final or drain acknowledgement.
+- `setengine` and `restart` keep the connection open: each engine session has
+  its own sink, the old session's Final precedes the new `enginechanged`, only
+  the newest session's close ends the connection, and a requested language is
+  re-applied to the new session (trx-pyjn).
+
+### Kyutai removed
+
+- Removes the Kyutai (moshi/Candle) engine, `--engine kyutai`, `--hf-repo`,
+  `--with-kyutai`, `--verbose-injection`, Kyutai examples and the language-priming
+  reference-audio install. FLEURS-de WER was 69% versus 5-15% for the remaining
+  engines (history/german-asr-baseline-phase0.md). Drops moshi, candle, cudarc,
+  indicatif and the vendored SentencePiece build; hf-hub is now engine-only.
+- Default engine is parakeet-rs (multilingual Nemotron) when compiled, else
+  Moonshine; a build without either refuses `ears server` with "this build has no
+  ASR engine" before touching config or pid files. `parakeet-rs` is now a default
+  cargo feature; desktop client releases (`--no-default-features`) and ears-ui
+  remain engine-free.
+- Existing config.toml files with `[storage]` or `[model]` (`prime_languages`) keep
+  loading; the tables are ignored with a one-line warning and dropped on save.
+- `ears-dictation --engine` validates against the protocol's engine names, not the
+  engines compiled into the client build.
+
+### Local wake speaker experiments
+
+- Wires the pinned CPU FASTDIAR phrase encoder into the existing wake capture ring,
+  using detector-clock windows and one bounded worker. No second microphone,
+  per-wake speaker process, retained WAV, filtering or voice-derived authority.
+- Adds `ears speaker` for offline pinned-model installation, explicit recognition-only
+  canonical enrollment, safe configuration preview/apply, WAV probes and bounded
+  event queries. Sources remain untouched; no synthesis or publication consent is
+  inferred. Duration bounds and optional matching strictness stay caller-controlled.
+- Preserves portable abstentions and diagnostic scores; no tuning means Uncalibrated,
+  never a forced nearest identity. Generation/deadline/shutdown and registry-change
+  checks suppress stale names. Results remain explicitly unqualified local tuning.
+- Normal desktop clients compile this capability and report it in build-info, but
+  inference remains opt-in. Settings visuals, enrollment capture and independent
+  speaker/phone accuracy are not supplied by this slice. See `docs/wake-speaker.md`.
+
+### FASTDIAR short-span speaker provider
+
+- Consumes the public voqx snapshot with opt-in, caller-selected short-phrase bounds.
+  Prepared phrase encoders now work at 300/600/800 ms rather than inheriting the legacy
+  1.52 s floor. Canonical references and explicit thresholds must match the selected band.
+  Changing thresholds changes the provider revision even when the policy ID is reused.
+- Compensates ingress FFT filter delay and emits the exact resampled source duration;
+  source clocks no longer follow padded FFT block lengths. No silence is added to satisfy
+  a phrase minimum. Scope reports the selected floor and actual ingress/observed durations.
+- Activates dynamic ORT for `speaker-fastdiar`, avoiding static protobuf collisions with
+  SentencePiece. Fifteen deterministic provider tests, a source-tail resampling test and
+  two actual CPU graph tests pass with an explicit ONNX Runtime 1.24.2 library. These
+  generated-signal checks do not qualify speaker accuracy. Live annotation setup is
+  described above; default-disabled filtering remains unchanged.
+
+- Adds `speaker_gate::fastdiar` (feature `speaker-fastdiar`): an in-process provider for
+  1.52-10 s spans, which the existing gate could not evaluate because it requires exactly
+  one 10 s WeSpeaker window. The encoder is the pinned explicit-state FASTDIAR graph; the
+  references are a read-only snapshot of canonical profiles. Engine, model version and
+  dimensions never mix with WeSpeaker profiles.
+- Uncalibrated snapshots abstain (`Unknown`), never naming the nearest neighbour; errors and
+  cancellation are reported as errors, never as negative identity. Evidence is not
+  authorization and does not enable filtering (`Mode::Disabled` remains the default).
+- `voqx-recognition` now has `default-features = false` in this build; `speaker-voqx`
+  enables its WeSpeaker backend explicitly, so the FASTDIAR backend pulls neither speakrs
+  nor OpenBLAS. The voqx pin moves to the public snapshot that carries the new API.
+- Verified: 10 deterministic tests through the public provider interface (span bounds at
+  the 24 kHz ingress clock, resampling, non-finite/silent input, cancellation fencing,
+  incompatible space/calibration, uncalibrated abstention, calibrated naming, backend
+  failure). The opt-in real-graph test needs `ORT_DYLIB_PATH`: this build pins `ort` as
+  `load-dynamic`, so a matching ONNX Runtime dylib must be supplied at runtime.
+
 All notable changes to eaRS are documented in this file.
 
 ## [Unreleased]

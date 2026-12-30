@@ -3,7 +3,7 @@
 use super::*;
 
 /// Visible rows per page of dictionary entries / profiles.
-pub(in crate::settings) const DICT_ROWS: usize = 10;
+pub(in crate::settings) const DICT_ROWS: usize = 7;
 pub(in crate::settings) const PROFILE_ROWS: usize = 9;
 
 impl Column<'_> {
@@ -18,6 +18,26 @@ impl Column<'_> {
                 "toggle",
                 label,
                 help,
+                span,
+                y,
+                ROW,
+                json!(false),
+            );
+        }
+    }
+    /// Label, then a row of latching keys across the control column.
+    fn key_row(&mut self, id: &str, text: &str, help: &str, keys: &[(&str, &str, &str)]) {
+        let y = self.next_row();
+        self.legend(id, text, help, y);
+        let (control, module) = (self.control, self.module);
+        for (span, (key, label, key_help)) in control.tracks(keys.len(), GAP).into_iter().zip(keys)
+        {
+            self.b.add(
+                key,
+                module,
+                "toggle",
+                label,
+                key_help,
                 span,
                 y,
                 ROW,
@@ -227,14 +247,21 @@ pub(super) fn overlay(b: &mut Builder, left: Span, right: Span, top: f64) {
                 "Show a second row when the notched island is active.",
             ),
         ]);
-        c.keys(&[
-            ("ov.animate", "Animate", "Animate the island and indicator."),
-            (
-                "ov.always",
-                "Always",
-                "Animate even when the system asks for reduced motion.",
-            ),
-        ]);
+        // Motion preferences get their own labelled row, so the island bank
+        // above is two full rows of three with no empty slot.
+        c.key_row(
+            "ov.motion",
+            "Motion",
+            "Island and indicator animation.",
+            &[
+                ("ov.animate", "Animate", "Animate the island and indicator."),
+                (
+                    "ov.always",
+                    "Always",
+                    "Animate even when the system asks for reduced motion.",
+                ),
+            ],
+        );
         c.stepper(
             "ov.anchor",
             "Anchor",

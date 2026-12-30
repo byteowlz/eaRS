@@ -174,6 +174,16 @@ pub struct CaptureBoundary {
     pub start_sample: u64,
     pub end_sample: u64,
     pub complete: bool,
+    /// Exact origin of this capture in the history clock, not an ASR-arrival estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_origin: Option<CaptureOrigin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CaptureOrigin {
+    pub run_id: String,
+    pub generation: u64,
+    pub history_start_sample: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -287,6 +297,7 @@ pub struct AudioHistory {
     dir: PathBuf,
     tap: Arc<AudioTap>,
     session_id: String,
+    capture_origin: Option<CaptureOrigin>,
     utterance_start: Option<u64>,
     last_end: u64,
     inserted: String,
@@ -342,6 +353,7 @@ impl AudioHistory {
             dir,
             tap: AudioTap::new(capacity),
             session_id: new_id(),
+            capture_origin: None,
             utterance_start: None,
             last_end: 0,
             inserted: String::new(),
@@ -378,6 +390,7 @@ impl AudioHistory {
     /// Listening started: a new capture session.
     pub fn begin_session(&mut self) {
         self.session_id = new_id();
+        self.capture_origin = None;
         self.discard();
         self.capture_app = None;
         self.capture_needs_quiet = false;
@@ -386,6 +399,17 @@ impl AudioHistory {
         if let Some(vad) = &mut self.capture_vad {
             vad.reset(self.tap.position(), false);
         }
+    }
+
+    /// Begin retention with the same opaque run/generation used by the wake tee.
+    /// Metadata only: capture, retention policy and PCM remain unchanged.
+    pub fn begin_clocked_session(&mut self, run_id: &str, generation: u64) {
+        self.begin_session();
+        self.capture_origin = Some(CaptureOrigin {
+            run_id: run_id.to_owned(),
+            generation,
+            history_start_sample: self.tap.position(),
+        });
     }
 
     /// The first word of an utterance arrived.
@@ -524,6 +548,9 @@ impl AudioHistory {
                 && self.excluded_app(ctx).is_none()
                 && !(self.config.pause_on_secure_input && ctx.secure_input);
             if !allowed {
+                // Excluded batches do not advance the retained history clock, so
+                // an affine wake/source link is no longer valid in this capture.
+                self.capture_origin = None;
                 self.tap.clear();
                 self.capture_app = None;
                 self.capture_needs_quiet = true;
@@ -612,6 +639,7 @@ impl AudioHistory {
                 start_sample: clip.start,
                 end_sample: clip.end,
                 complete: clip.complete,
+                capture_origin: self.capture_origin.clone(),
             }),
         )?;
         Ok(())
@@ -1060,7 +1088,7 @@ pub fn export(dir: &Path, out: &Path) -> Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1223,7 +1251,7 @@ mod tests {
     }
 
     #[cfg(feature = "client-vad")]
-    fn client_history(root: &Path) -> AudioHistory {
+    pub(in crate::dictation) fn client_history(root: &Path) -> AudioHistory {
         // Only synthetic tests use marker energy as an explicit probability
         // source. Production always loads the hash-verified Silero model.
         struct MarkerScorer;
@@ -1252,6 +1280,81 @@ mod tests {
                 .unwrap(),
         );
         history
+    }
+
+    #[test]
+    fn legacy_capture_boundary_does_not_invent_a_clock_origin() {
+        let old = serde_json::json!({"source":"client_silero", "start_sample":100, "end_sample":200, "complete":true});
+        let boundary = serde_json::from_value::<CaptureBoundary>(old.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(boundary).unwrap(),
+            old,
+            "legacy rows round-trip without manufacturing an origin"
+        );
+    }
+
+    #[cfg(feature = "client-vad")]
+    #[test]
+    fn capture_origin_links_retained_pcm_without_retiming_or_cross_run_reuse() {
+        let root = temp_dir("clock-origin");
+        let mut history = client_history(&root);
+        history.tap.push(&vec![0.0; 1234]);
+        history.begin_clocked_session("run-a", 42);
+        let mut pcm = vec![0.0; 12_000];
+        pcm.extend(vec![0.5; 24_000]);
+        pcm.extend(vec![0.0; 24_000]);
+        history.record_capture(&pcm, &ctx("")).unwrap();
+        let before = load_records(&root).unwrap();
+        assert_eq!(before.len(), 1);
+        let span = before[0].capture_boundary.as_ref().unwrap();
+        assert_eq!(
+            span.capture_origin,
+            Some(CaptureOrigin {
+                run_id: "run-a".into(),
+                generation: 42,
+                history_start_sample: 1234,
+            })
+        );
+        let expected = encode_wav(
+            &pcm[(span.start_sample - 1234) as usize..(span.end_sample - 1234) as usize],
+            SAMPLE_RATE,
+        );
+        assert_eq!(
+            fs::read(root.join(&before[0].audio_path)).unwrap(),
+            expected
+        );
+        let next_start = history.tap.position();
+        history.begin_clocked_session("run-b", 42);
+        history.record_capture(&pcm, &ctx("")).unwrap();
+        let after = load_records(&root).unwrap();
+        assert_eq!(after[0], before[0]);
+        assert_eq!(
+            after[1].capture_boundary.as_ref().unwrap().capture_origin,
+            Some(CaptureOrigin {
+                run_id: "run-b".into(),
+                generation: 42,
+                history_start_sample: next_start,
+            })
+        );
+        history
+            .record_capture(
+                &vec![0.0; 1920],
+                &CommitContext {
+                    secure_input: true,
+                    ..ctx("")
+                },
+            )
+            .unwrap();
+        assert!(
+            history.capture_origin.is_none(),
+            "privacy gaps must not retain a false source link"
+        );
+        history.begin_session();
+        assert!(
+            history.capture_origin.is_none(),
+            "unclocked sessions never reuse the prior anchor"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "client-vad")]

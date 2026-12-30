@@ -30,16 +30,8 @@ sudo pacman -S --needed cuda cmake alsa-lib opus xdotool
 
 echo "System dependencies installed"
 
-# Install sentencepiece from AUR
-echo -e "${GREEN}Step 2: Installing sentencepiece from AUR...${NC}"
-if ! pacman -Qi sentencepiece &>/dev/null; then
-  yay -S --needed sentencepiece
-else
-  echo "sentencepiece already installed"
-fi
-
 # Check for NVIDIA GPU
-echo -e "${GREEN}Step 3: Checking for NVIDIA GPU...${NC}"
+echo -e "${GREEN}Step 2: Checking for NVIDIA GPU...${NC}"
 if ! command -v nvidia-smi &>/dev/null; then
   echo -e "${YELLOW}Warning: nvidia-smi not found. Make sure NVIDIA drivers are installed.${NC}"
 else
@@ -48,10 +40,9 @@ else
 fi
 
 # Set up environment variables
-echo -e "${GREEN}Step 4: Setting up environment variables...${NC}"
+echo -e "${GREEN}Step 3: Setting up environment variables...${NC}"
 export PATH=/opt/cuda/bin:$PATH
 export CUDA_ROOT=/opt/cuda
-export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
 
 # Detect GPU compute capability
 if command -v nvidia-smi &>/dev/null; then
@@ -79,7 +70,7 @@ if command -v nvidia-smi &>/dev/null; then
 fi
 
 # Build with CUDA support
-echo -e "${GREEN}Step 5: Building eaRS with CUDA support...${NC}"
+echo -e "${GREEN}Step 4: Building eaRS with CUDA support...${NC}"
 cargo install path . --features cuda
 
 # Check if build was successful
@@ -87,7 +78,7 @@ if [ $? -eq 0 ]; then
   echo -e "${GREEN}Build successful!${NC}"
 
   # Install binary
-  echo -e "${GREEN}Step 6: Installing binary...${NC}"
+  echo -e "${GREEN}Step 5: Installing binary...${NC}"
   sudo cp target/release/ears /usr/local/bin/
   sudo cp target/release/ears-server /usr/local/bin/
   sudo cp target/release/ears-dictation /usr/local/bin/
@@ -104,7 +95,6 @@ if [ $? -eq 0 ]; then
   echo -e "${YELLOW}Note: To build again in the future, set these environment variables:${NC}"
   echo "  export PATH=/opt/cuda/bin:\$PATH"
   echo "  export CUDA_ROOT=/opt/cuda"
-  echo "  export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1"
 else
   echo -e "${RED}Build failed. Please check the error messages above.${NC}"
   exit 1

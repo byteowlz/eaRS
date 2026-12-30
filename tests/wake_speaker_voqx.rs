@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use ears::dictation::wake_speaker::{check, write_wav, SpeakerConfig, SpeakerMode, SpeakerVerdict};
+use ears::dictation::wake_speaker::{SpeakerConfig, SpeakerMode, SpeakerVerdict, check, write_wav};
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -70,8 +70,10 @@ fn documented_command_works_with_real_multiline_cli_evidence() -> Result<()> {
     ]);
     let config = SpeakerConfig {
         command,
+        local: None,
         identity: "vox-fixture".into(),
         threshold: 0.6,
+        enabled: None,
         mode: SpeakerMode::Annotate,
         min_ms: 1000,
         timeout_ms: 10_000,

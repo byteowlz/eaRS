@@ -1,6 +1,34 @@
 //! Regression: a paused Recording notch must not recreate its window every tick.
 use super::*;
 
+#[test]
+fn physical_release_bypasses_linger_without_changing_other_overlay_preferences() {
+    let mut overlay = OverlayConfig {
+        enabled: true,
+        dormant_dot: true,
+        linger_ms: 60_000,
+        ..OverlayConfig::default()
+    };
+    assert!(
+        overlay_requested(&overlay, false),
+        "held capture stays visible"
+    );
+    assert!(
+        !overlay_requested(&overlay, true),
+        "release closes before phase/linger"
+    );
+    assert!(
+        overlay_requested(&overlay, false),
+        "new capture reopens normally"
+    );
+    assert_eq!(overlay.linger_ms, 60_000, "never rewrite saved preferences");
+    overlay.enabled = false;
+    assert!(!overlay_requested(&overlay, false));
+    overlay.enabled = true;
+    overlay.transcript = TranscriptStyle::Hidden;
+    assert!(!overlay_requested(&overlay, false));
+}
+
 fn ticks(
     applied: &mut WindowConfiguration,
     overlay: &OverlayConfig,

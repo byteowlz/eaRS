@@ -2,7 +2,7 @@
 //!
 //! Runs at the server audio ingress, before audio is handed to any engine, so a
 //! single acoustic voice-activity detector emits `Speech { active }` boundaries
-//! uniformly for every engine (kyutai, parakeet-rs, transcribe-cpp, and any
+//! uniformly for every engine (parakeet-rs, moonshine, transcribe-cpp, and any
 //! future engine). This is the single owner of speech-boundary events on the
 //! wire; engines keep their own internal endpointing for decoding, but do not
 //! emit boundaries themselves.
@@ -46,6 +46,16 @@ impl BoundaryVad {
             self.speech_samples = 0;
             self.silence_samples = 0;
         }
+    }
+
+    /// Close an open turn on the client's word (`endutterance`). Returns whether
+    /// a turn was open, so the boundary is emitted at most once per turn.
+    pub(crate) fn force_close(&mut self) -> bool {
+        let was_open = self.in_speech;
+        self.in_speech = false;
+        self.speech_samples = 0;
+        self.silence_samples = 0;
+        was_open
     }
 
     /// Feed one decoded PCM chunk. Returns `Some(true)` on a silence→speech
@@ -116,6 +126,19 @@ mod tests {
         assert_eq!(vad.observe(&quiet(3_600)), None);
         // Accumulated silence crosses the hangover: turn closes.
         assert_eq!(vad.observe(&quiet(3_600)), Some(false));
+    }
+
+    #[test]
+    fn a_client_end_closes_an_open_turn_once_and_suppresses_the_hangover() {
+        let mut vad = BoundaryVad::new(true, 24_000, 300);
+        assert!(!vad.force_close(), "no speech yet: nothing to close");
+        assert_eq!(vad.observe(&loud(3_000)), Some(true));
+        assert!(vad.force_close());
+        assert!(!vad.force_close(), "one boundary per turn");
+        // The detector's own hangover no longer fires for the closed turn.
+        assert_eq!(vad.observe(&quiet(7_200)), None);
+        // New speech opens a new turn as usual.
+        assert_eq!(vad.observe(&loud(3_000)), Some(true));
     }
 
     #[test]

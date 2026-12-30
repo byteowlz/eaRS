@@ -5,12 +5,17 @@ robot-ready**. Default-disabled ordinary dictation is unchanged. No enrollment,
 model/profile loading, deployment, microphone, UI redesign or robot effects are
 performed by this feature.
 
-## Three distinct capabilities
+The separate [local wake annotation workflow](wake-speaker.md) can load explicit
+resources and consented profiles for experiments. It does not enable this instruction
+gate, qualify speaker purity or grant authority.
+
+## Distinct capabilities
 
 | Path | Implemented | Qualification |
 |---|---|---|
-| `ears::speaker_gate::Gate` completed-audio path | Immutable bounded PCM token shared by ASR and evidence; final/dictionary join; asynchronous evidence; scoped single-use dispatch | Generated PCM, synthetic ASR/evidence and canonical synthetic registries tested. Real Kyutai completed-audio adapter compiles; model inference unrun. |
+| `ears::speaker_gate::Gate` completed-audio path | Immutable bounded PCM token shared by ASR and evidence; final/dictionary join; asynchronous evidence; scoped single-use dispatch | Generated PCM, synthetic ASR/evidence and canonical synthetic registries tested. No engine-specific adapter ships; real model inference unrun. |
 | `speaker_gate::voqx::VoqxProvider` (`speaker-voqx` Cargo feature) | Explicitly supplied `Embedder` + canonical recognition snapshot; resampling and real voqx embedding/matcher calls | Compile-only, **evidence-only**. It cannot permit allowlist instructions: checkpoint attestation and calibrated overlap/speaker-change detector are missing. |
+| `speaker_gate::fastdiar::FastdiarProvider` (`speaker-fastdiar` feature) | Explicitly prepared legacy window or tunable phrase encoder + exact canonical snapshot/calibration; delay-compensated 24 kHz ingress conversion | Deterministic provider/resampling tests and generated-signal CPU graph tests pass. Evidence-only. Its raw observation path is used by opt-in [local wake tests](wake-speaker.md); strict instruction admission remains unqualified. |
 | Native dictation over legacy WebSocket | Configured policy blocks before live typing, mode controls, command matching, `Utterance` or `PromptReady` dispatch | Enabled modes report `unsupported_audio_binding`; provisional `Partial` remains reference-only. No microphone-arrival slicing, speaker cache or fallback. Browser/remote speaker gating is not implemented. |
 
 `Status` distinguishes mode, provider presence and `unavailable`, `evidence_only`
@@ -35,11 +40,9 @@ actual permission/effect implementation:
    completed acoustic boundary. Duplicate boundaries return the same token.
 3. On an ASR worker, call the token's `transcribe` with a final-only transcriber,
    applying dictionary normalization before returning the authoritative text.
-   `transcribe_kyutai` wires the same immutable PCM into an existing caller-owned
-   eaRS `Model::transcribe_pcm`; it loads nothing. This requires an exclusively
-   owned, unbatched model, resets state around the input (including prior priming),
-   and must not use a shared server model. Existing ASR-only silence finalization
-   is not speaker evidence; no silence is added to the recognition input. Its real
+   The transcriber must run on an exclusively owned engine instance, never a
+   shared server session, so earlier audio cannot leak into this final.
+   Existing ASR-only silence finalization is not speaker evidence; no silence is added to the recognition input. Its real
    inference is not part of software fixture proof. ASR callbacks are trusted in-process adapters, not
    an untrusted way to attach arbitrary speaker verdicts to another input.
 4. `submit_final` and nonblocking `poll`. Newer final corrections invalidate old
@@ -56,7 +59,7 @@ actual permission/effect implementation:
    The current authoritative registry snapshot must be refreshed before effects;
    the module does not watch registry files or notice undeclared external changes.
 
-Keep `transcribe`/`transcribe_kyutai` off capture/render threads. The gate submits
+Keep `transcribe` off capture/render threads. The gate submits
 speaker work to one bounded local worker. Do not resubmit detached observations
 as instructions. `Mode::Annotate` produces reference outcomes with bounded
 uncertainty/failure reasons and can **never** dispatch, regardless of its text.
@@ -113,15 +116,60 @@ alone is not an overlap/switch detector. The caller-supplied profile model versi
 is not attestation of the actual embedder checkpoint. This is why actual voqx
 remains evidence-only even for a confident identity.
 
-This source slice uses the read-only sibling `../voqx` checkout (reviewed HEAD
-`36ca757a7f4f5f28bfc2b4ed97cfe63919e5082e`) and Cargo.lock's `speakrs 0.4.2`.
-Standalone packaging without that sibling/pinned dependency has not been qualified.
+Cargo.toml and Cargo.lock pin the public voqx Git snapshot; fresh source builds
+need no private Forgejo access or sibling checkout. Native runtime/model packaging
+is a separate qualification task.
 No real registry, recording, private vector or model was used for the fixture
 suite. The ignored `opt_in_local_voqx_adapter_remains_evidence_only` test requires
 separately authorized local model inference, explicit
 `EARS_SPEAKER_INFERENCE_CONSENT=explicit-local-generated-pcm-only` and an existing
 `EARS_SPEAKER_MODEL_DIR`; it uses generated PCM and a synthetic registry and must
 not be enabled by ordinary CI. It is unrun in this slice.
+
+## Tunable FASTDIAR phrases (prepared library interface)
+
+The public voqx pin includes `FastdiarWindowEncoder::load_phrase`:
+
+```rust,ignore
+use voqx_recognition::{
+    fastdiar::FastdiarWindowEncoder,
+    speaker_registry::reference_snapshot,
+    speaker::WindowEncoder,
+};
+use ears::speaker_gate::fastdiar::FastdiarProvider;
+
+// 300 ms to 10 s, in the encoder's 16 kHz clock. Explicit opt-in, not a default.
+let encoder = FastdiarWindowEncoder::load_phrase(model_path, 4_800, 160_000)?;
+let snapshot = reference_snapshot(&registry, encoder.space(), &["vox-consenting-person"])?;
+let provider = FastdiarProvider::from_prepared(encoder, snapshot, explicit_policy)?;
+// Ingress is 24 kHz: supported_span() returns (7200, 240000).
+```
+
+Both bounds belong to the profile's version and exact reference fingerprint.
+Wrong checkpoint, engine, reference band or calibration is rejected, not migrated.
+Matching thresholds/margin/guard are caller-supplied `SpeakerCalibration` fields;
+missing policy abstains. The provider revision also binds policy contents and the
+resampling implementation, so reusing a policy ID cannot hide changed thresholds.
+`Mode::Disabled` stays the default, and `instruction_capable()` stays false.
+No Settings control, live enrollment or wake-path integration is implied.
+
+Ingress resampling uses rubato 0.15's FFT filter, drains its tail, removes its delay
+and emits exactly `floor(source_samples * 16000 / 24000)` samples. Structural filter
+extension never counts as extra source evidence. The real source span is checked
+against the selected band first; no padded FFT block can make a too-short phrase
+pass. Input duration, observed duration and selected minimum are reported separately.
+The final encoder frame may have model padding, excluded from the source clock.
+
+```sh
+just test-speaker-fastdiar
+# Compatible local ORT, e.g. the official CPU ONNX Runtime 1.24.2 distribution:
+ORT_DYLIB_PATH="$ORT_LIBRARY" just test-speaker-fastdiar-model "$PINNED_GRAPH"
+```
+
+`speaker-fastdiar` loads ORT dynamically (no ORT is linked at build time). The two opt-in tests run the pinned
+graph on generated signals (legacy and 300/600/800 ms phrase windows); they prove
+inference, resampling and abstention, not real-speaker accuracy or authentication.
+No private audio, microphone, server, GPU or cloud inference is involved.
 
 ## Configuration
 
@@ -161,10 +209,7 @@ cross-repo dependency. No follow-up public API/protocol/source change is made he
 
 ## Verification and safety
 
-Run `just test-speaker-gate` and `just check-speaker-gate`. On the reviewed
-macOS build, optional-feature test linking also emitted duplicate protobuf symbol
-warnings from static ORT/SentencePiece (exit 0); this remains a native packaging
-qualification gap, not a warning to suppress. No all-features accelerator build
+Run `just test-speaker-gate` and `just check-speaker-gate`. No all-features accelerator build
 or cross-platform qualification is claimed. The tests cover exact
 sealed PCM/final joining, dictionary-first exact mock intents, two allowed IDs,
 reference-only annotations, negative statuses/coverage/provider failures, stale

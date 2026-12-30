@@ -8,6 +8,17 @@ Fixed internal quanta keep output independent of callback partitioning. Native
 24 kHz bypasses filtering; other rates retain at most 128 target samples (<6 ms)
 of lookahead/buffering at stream shutdown, not at every utterance boundary.
 
+The device and wake paths precompute the same 32 filter coefficients for
+integer and half-sample steps (including 48 → 24 and 24 → 16 kHz). Other ratios,
+including 44.1 → 24 kHz, still evaluate the filter directly. Neither path rounds
+the sample clock or changes detector timing.
+
+With wake listening while dictation is paused, discarded PCM does not trigger
+audio-history foreground queries. Client-VAD history checks app identity and
+Secure Input once per batch of newly observed audio, including deferred audio
+when first observed. On macOS these checks skip window enumeration and drain
+temporary Cocoa objects on the worker. Insertion still checks the front window.
+
 The former callback-local linear interpolator lost samples at noninteger ratios,
 aliased high frequencies, mishandled more than two channels, and could panic on
 split stereo frames. Nine synthetic tests check rate/phase/partition invariance,

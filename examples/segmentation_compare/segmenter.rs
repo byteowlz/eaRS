@@ -34,9 +34,14 @@ pub struct Segmenter {
 
 impl Segmenter {
     pub fn new(rate: usize) -> Self {
+        Self::with_timing(rate, 800, 200)
+    }
+
+    /// Explicit hold/padding for attribution studies; defaults stay 800/200 ms.
+    pub fn with_timing(rate: usize, hold_ms: usize, padding_ms: usize) -> Self {
         Self {
-            hold: rate * 800 / 1000,
-            padding: rate * 200 / 1000,
+            hold: rate * hold_ms / 1000,
+            padding: rate * padding_ms / 1000,
             cap: rate * 30,
             pending: None,
             completed: HashSet::new(),

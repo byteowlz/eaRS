@@ -11,7 +11,8 @@ initialization. The production ASR server is a separate deployment.
   values are retained rather than resetting the user's configuration.
 - `ears --build-info`, `ears-dictation --build-info` and `ears-ui --build-info` report compiled capabilities as
   JSON without configuration reads, microphone access or model/runtime loading.
-  Packages require client-VAD capability, matching architecture and source commit.
+  Packages require client-VAD and FASTDIAR speaker capability, matching architecture
+  and source commit. Speaker inference remains off unless explicitly configured.
 - Finder and desktop shortcuts use the same home-based `.config/ears` convention
   as shell launches, unless `XDG_CONFIG_HOME` overrides it. Existing native-OS
   configuration directories remain readable when no preferred directory exists;
@@ -34,7 +35,8 @@ Rust, Bun, a checkout or sibling repositories.
 
 Use `just desktop-build <full-40-character-commit> /absolute/new/output [1..4 jobs]`.
 The builder archives that commit, checks the accepted renderer hash, builds only
-`ears`, `ears-dictation` and `ears-ui` with client-VAD (plus the standalone installer
+`ears`, `ears-dictation` and `ears-ui` with client-VAD and CPU FASTDIAR speaker
+capability (plus the standalone installer
 on Linux/Windows), and records binary/source hashes, capabilities and tool versions.
 It never builds from dirty/shared Cargo edits or installs/starts the application.
 The output directory must be new. This is a repeatable procedure, **not** a claim

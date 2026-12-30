@@ -173,13 +173,58 @@ Or the legacy plain text format:
 
 Both formats are accepted. The server will close the connection after processing the stop command.
 
+**End of utterance (client voice detection):**
+
+```json
+{ "type": "endutterance" }
+```
+
+Only after the server advertised `utterance-end/1` in `capabilities`. The client's
+own voice detector heard the speaker stop (eaRS dictation sends it after about
+250 ms of local quiet following speech), so the server closes the current turn
+now instead of waiting for its ingress boundary detector: the engine flushes the
+words it was still holding back and a `speech` event with `active: false`
+follows, exactly as after a detected pause. It is ignored when no turn is open,
+and a turn closed this way does not produce a second boundary. Unlike `drain`,
+the connection stays open.
+
 **Change language:**
 
 ```json
 { "type": "setlanguage", "lang": "en" }
 ```
 
-Dynamically switches the transcription language during an active session. Common language codes:
+Dynamically switches the transcription language during an active session.
+The current utterance is finalized first; the new language applies from the
+next one. The server confirms with `{"type":"languagechanged","lang":"de"}`;
+an unsupported code gets an `error` reply instead.
+
+Engines that support live selection advertise their exact accepted codes, and
+the session's starting language, in `capabilities` (both fields are omitted
+for fixed-language engines such as Moonshine or Parakeet Ultra, and for
+Parakeet-TDT v3, which detects the language itself and answers `setlanguage`
+with an `error`):
+
+```json
+{ "type": "capabilities", "features": ["dictation-drain/1", "utterance-end/1"],
+  "languages": ["auto", "de", "de-DE", "en", "en-US", "..."], "language": "auto",
+  "engines": [
+    { "id": "parakeet-rs", "label": "nemotron-3.5-asr-streaming-0.6b-onnx" },
+    { "id": "moonshine", "label": "moonshine-tiny-de-ft" }
+  ] }
+```
+
+`engines` lists the engines this server process **loaded**, in the build's CLI
+listing order, each with a short label for its configured model (the loaded
+model directory or file name; a fine-tuned export is identifiable from the
+public base). It is recomputed for every `capabilities` message, so it always
+describes the running process. The field is omitted by older servers: an
+absent or empty list means "not stated", never "nothing loaded", and a client
+must not offer a switch from it. An engine the server did not list is not
+loaded and `setengine` answers `error`.
+
+Clients should offer only advertised codes and show the confirmed language,
+not just the requested one. Common language codes:
 - `en` - English
 - `fr` - French
 - `de` - German
@@ -189,6 +234,22 @@ Dynamically switches the transcription language during an active session. Common
 - `ja` - Japanese
 
 The language change takes effect immediately for subsequent audio.
+
+**Switch engine or restart the session:**
+
+```json
+{ "type": "setengine", "engine": "moonshine" }
+{ "type": "restart" }
+```
+
+The connection stays open. The previous engine session finalizes the audio it
+already accepted, and its remaining `word` messages and `final` are delivered
+**before** the new `enginechanged` + `capabilities`; everything after that
+announcement belongs to the new session, and later audio reaches only the new
+engine. A language set with `setlanguage` is re-applied to the new session when
+it offers that code. If the old session has not finished within 3 s, its
+remaining output is dropped and the new session's output flows. A busy or
+unavailable engine gets an `error` and the current session is kept.
 
 ### Server → Client Messages
 
@@ -208,6 +269,24 @@ Sent for each transcribed word:
 ```
 
 `end_time` may be `null` for words still being processed.
+
+`word` messages are append-only: a client can type them as they arrive. Their
+granularity depends on the engine. Nemotron (`parakeet-rs`) emits words while
+you speak; Moonshine and Parakeet-TDT (`parakeet-tdt`) emit the words of an
+utterance together when it ends (the server's speech boundary, a drain or a
+stop).
+
+#### interim
+
+A revisable preview of the session transcript (committed words plus the
+tentative rest of the current utterance). Each `interim` replaces the previous
+one; it is never typed. Moonshine, transcribe.cpp and Parakeet-TDT send them;
+Parakeet-TDT re-decodes the current utterance every `interim_interval_ms` of
+audio (default 1000, configurable with `--parakeet-tdt-interim-ms`):
+
+```json
+{ "type": "interim", "text": "Guten Morgen, ich" }
+```
 
 #### final
 
@@ -237,7 +316,17 @@ Sent when an error occurs:
 
 Common errors:
 
-- `"server busy"` - Another client is already streaming audio
+- `"server busy - maximum concurrent sessions reached"` - every session of the
+  selected engine is in use (`--max-sessions`, or one session for Moonshine).
+- `"engine overloaded; audio was dropped and the stream cannot be finalized"` -
+  the engine's bounded audio queue stayed full for 1 s (the client streams
+  faster than the engine decodes). The session is cancelled without a `final`
+  or drain acknowledgement and the connection closes.
+
+When a client disconnects (close frame, dropped connection) its sessions are
+cancelled: queued audio is discarded rather than decoded and the session
+permit is released after at most the chunk being decoded, so a new connection
+is served immediately.
 
 #### whisper_processing (optional)
 
@@ -247,7 +336,7 @@ Sent when Whisper enhancement starts processing a sentence (requires `--whisper`
 {
   "type": "whisper_processing",
   "sentence_id": "uuid",
-  "original_text": "text from Kyutai model",
+  "original_text": "text from the ASR engine",
   "start_time": 1.0,
   "end_time": 3.5
 }
@@ -569,11 +658,10 @@ ears server start [OPTIONS]
 Options:
 
 - `--bind <addr>`: Bind address (default: `0.0.0.0:<config-port>`)
-- `--hf-repo <repo>`: Hugging Face model repository (default: `kyutai/stt-1b-en_fr-candle`)
-- `--cpu`: Force CPU execution (otherwise uses CUDA/Metal when available)
+- `--engine <name>`: Default engine (`parakeet-rs` when compiled, else `moonshine`)
+- `--cpu`: Force parakeet-rs CPU execution (otherwise its GPU provider when available)
 - `--timestamps`: Include word-level timestamps
-- `--vad`: Enable Voice Activity Detection
-- `--whisper`: Enable Whisper post-processing (requires `--features whisper` at build time)
+- `--vad`: Reported in `status` (boundaries come from the ingress VAD)
 
 Example:
 
@@ -581,11 +669,19 @@ Example:
 ears server start --bind 0.0.0.0:8765 --timestamps --vad
 ```
 
-Check server status:
+Check server status (reports the running server's live engine and model
+labels from its `status`/`capabilities`, when the server advertises them):
 
 ```bash
 ears server status
+# ears server is running (pid 1234)
+# server is accepting connections on port 8765
+# engine: parakeet-rs (model: nemotron-3.5-asr-streaming-0.6b-onnx)
+# available engines: parakeet-rs (nemotron-3.5-asr-streaming-0.6b-onnx), \
+#   transcribe-cpp (Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf)
 ```
+
+The `status` message carries the same `engines` array as `capabilities`
 
 Stop the server:
 
@@ -697,7 +793,10 @@ class RobustEarsClient {
 
 ### Single Client Design
 
-The server is designed for **one active audio streaming client** at a time. While multiple clients can connect to monitor transcription results, only one should send audio data. Attempting to stream from multiple clients simultaneously will result in mixed audio and poor transcription quality.
+Each connection gets its own engine session, up to the engine's session limit;
+concurrent connections never share or mix audio. Aggregate throughput is
+bounded by the engine and hardware (parakeet-rs shares one model across
+sessions), so measure the real-time headroom before adding streams.
 
 ### Message Frequency
 
@@ -860,6 +959,7 @@ Frame Type:   Binary WebSocket message
 | Type | Description | Fields |
 |------|-------------|--------|
 | `word` | Real-time word recognition | `word`, `start_time`, `end_time` |
+| `interim` | Revisable preview, replaces the previous one | `text` |
 | `final` | Complete transcription | `text`, `words[]` |
 | `error` | Error occurred | `message` |
 | `whisper_processing` | Whisper enhancement started | `sentence_id`, `original_text`, `start_time`, `end_time` |
@@ -871,6 +971,7 @@ Frame Type:   Binary WebSocket message
 |---------|--------|-------------|
 | Stop | `"stop"` or `{"type":"stop"}` | End transcription session |
 | Set Language | `{"type":"setlanguage","lang":"en"}` | Change transcription language |
+| End utterance | `{"type":"endutterance"}` | Close the current turn now (`utterance-end/1`) |
 
 ### Server Commands
 

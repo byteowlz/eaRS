@@ -5,7 +5,7 @@
 //! eaRS only needs key identity and modifiers, never the characters typed.
 use core_foundation::runloop::CFRunLoop;
 use core_graphics::event::{
-    CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventType, CallbackResult, EventField, KeyCode,
 };
 use rdev::{EventType, Key};
@@ -179,26 +179,67 @@ fn dispatch(
     }
 }
 
+/// Who posted a tapped event. `Own` is this process, i.e. our own text
+/// insertion, never a person pressing a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Hardware,
+    Own,
+}
+
+/// Classify a tapped event by its source process (0 for real hardware).
+pub(super) fn origin(source_pid: i64) -> Origin {
+    if source_pid != 0 && source_pid == i64::from(std::process::id()) {
+        Origin::Own
+    } else {
+        Origin::Hardware
+    }
+}
+
 fn dispatch_event(
     kind: CGEventType,
-    event: &CGEvent,
+    code: u16,
+    flags: CGEventFlags,
+    origin: Origin,
     modifiers: &mut Modifiers,
     callback: &mut impl FnMut(EventType),
 ) {
+    // Injected text is not a keypress. Enigo posts each chunk as keycode 0 with
+    // `CGEventFlagNull` at the HID tap, so reading it as input would reconcile
+    // every held modifier away: a held push-to-talk key would release by itself
+    // mid-utterance and the overlay would close while the owner is speaking.
+    if origin == Origin::Own {
+        return;
+    }
     if !matches!(
         kind,
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
     ) {
         return;
     }
-    if let Ok(code) =
-        u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+    dispatch(kind, code, flags, modifiers, callback);
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+}
+
+/// Ask macOS for Input Monitoring once per process, so a fresh install shows
+/// the system prompt instead of failing silently.
+fn request_listen_access() {
+    static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // SAFETY: argument-free CoreGraphics queries, available since macOS 10.15.
+    if !unsafe { CGPreflightListenEventAccess() }
+        && !REQUESTED.swap(true, std::sync::atomic::Ordering::SeqCst)
     {
-        dispatch(kind, code, event.get_flags(), modifiers, callback);
+        unsafe { CGRequestListenEventAccess() };
     }
 }
 
 pub(super) fn listen(callback: impl FnMut(EventType) + 'static) -> Result<(), String> {
+    request_listen_access();
     let state = RefCell::new((Modifiers::default(), callback));
     CGEventTap::with_enabled(
         CGEventTapLocation::HID,
@@ -216,20 +257,34 @@ pub(super) fn listen(callback: impl FnMut(EventType) + 'static) -> Result<(), St
             ) && let Ok(mut state) = state.try_borrow_mut()
             {
                 let (modifiers, callback) = &mut *state;
-                dispatch_event(kind, event, modifiers, callback);
+                if let Ok(code) =
+                    u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+                {
+                    dispatch_event(
+                        kind,
+                        code,
+                        event.get_flags(),
+                        origin(
+                            event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID),
+                        ),
+                        modifiers,
+                        callback,
+                    );
+                }
             }
             CallbackResult::Keep
         },
         CFRunLoop::run_current,
     )
     .map_err(|_| {
-        "cannot create macOS hotkey event tap; check Input Monitoring permissions".to_string()
+        "macOS denied the keyboard listener; allow eaRS under System Settings > Privacy & Security > Input Monitoring".to_string()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_graphics::event::CGEvent;
     #[test]
     fn every_supported_hotkey_keycode_maps_correctly() {
         let pairs = [
@@ -299,9 +354,15 @@ mod tests {
         event.set_flags(CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagShift);
         let mut modifiers = Modifiers::default();
         let mut events = Vec::new();
-        dispatch_event(CGEventType::KeyDown, &event, &mut modifiers, &mut |e| {
-            events.push(e)
-        });
+        dispatch_event(
+            CGEventType::KeyDown,
+            u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+                .unwrap(),
+            event.get_flags(),
+            Origin::Hardware,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
         assert_eq!(
             events,
             [
@@ -311,6 +372,97 @@ mod tests {
             ]
         );
         // The synthetic event is never posted to the OS or delivered to other apps.
+    }
+
+    #[test]
+    fn our_own_posted_events_are_not_input() {
+        assert_eq!(origin(0), Origin::Hardware);
+        assert_eq!(origin(1), Origin::Hardware);
+        assert_eq!(origin(i64::from(std::process::id())), Origin::Own);
+    }
+
+    #[test]
+    fn injected_text_never_releases_a_held_push_to_talk_modifier() {
+        // Modifier-only push to talk: Left Command is held and the owner speaks.
+        let mut modifiers = Modifiers::default();
+        let mut events = Vec::new();
+        dispatch_event(
+            CGEventType::FlagsChanged,
+            KeyCode::COMMAND,
+            CGEventFlags::CGEventFlagCommand,
+            Origin::Hardware,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
+        assert_eq!(events, [EventType::KeyPress(Key::MetaLeft)]);
+        events.clear();
+        // The recognizer's words are inserted by this process: enigo posts
+        // keycode 0 with `CGEventFlagNull` at the same HID tap.
+        dispatch_event(
+            CGEventType::KeyDown,
+            0,
+            CGEventFlags::CGEventFlagNull,
+            Origin::Own,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
+        assert!(
+            events.is_empty(),
+            "our own text must never read as a key event: {events:?}"
+        );
+        // The hold is still owned, so continuing speech keeps the capture open.
+        dispatch_event(
+            CGEventType::KeyDown,
+            KeyCode::ANSI_A,
+            CGEventFlags::CGEventFlagCommand,
+            Origin::Hardware,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
+        assert!(
+            !events.contains(&EventType::KeyRelease(Key::MetaLeft)),
+            "the hold was released without the owner letting go: {events:?}"
+        );
+        // Letting go is a real hardware event and still ends the hold.
+        dispatch_event(
+            CGEventType::FlagsChanged,
+            KeyCode::COMMAND,
+            CGEventFlags::CGEventFlagNull,
+            Origin::Hardware,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
+        assert_eq!(events.last(), Some(&EventType::KeyRelease(Key::MetaLeft)));
+    }
+
+    #[test]
+    fn hardware_events_without_flags_still_reconcile_a_lost_modifier() {
+        // The own-process exemption must not weaken real lost-event recovery.
+        let mut modifiers = Modifiers::default();
+        let mut events = Vec::new();
+        dispatch(
+            CGEventType::FlagsChanged,
+            KeyCode::SHIFT,
+            CGEventFlags::CGEventFlagShift,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
+        dispatch_event(
+            CGEventType::KeyDown,
+            KeyCode::ANSI_A,
+            CGEventFlags::CGEventFlagNull,
+            Origin::Hardware,
+            &mut modifiers,
+            &mut |e| events.push(e),
+        );
+        assert_eq!(
+            events,
+            [
+                EventType::KeyPress(Key::ShiftLeft),
+                EventType::KeyRelease(Key::ShiftLeft),
+                EventType::KeyPress(Key::KeyA)
+            ]
+        );
     }
 
     #[test]

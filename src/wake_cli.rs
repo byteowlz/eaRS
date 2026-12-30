@@ -6,10 +6,14 @@
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use ears::dictation::wake::{WakeAction, WakeConfig};
-use ears::wake_models::{self, ACTIVE_HEADS_WARNING, Catalog, Store};
+use ears::wake_models::{self, ACTIVE_HEADS_WARNING, Store};
 
 #[derive(Subcommand)]
 pub enum WakeCommand {
+    /// Enable the configured detector/bindings on the next dictation client start.
+    Enable,
+    /// Disable wake listening without deleting detector settings or action bindings.
+    Disable,
     /// List heads in the published catalog (and whether they are installed or bound).
     Catalog {
         #[arg(long)]
@@ -131,8 +135,13 @@ fn rebind(store: &Store, head: &str, action: Option<WakeAction>) -> Result<()> {
         );
     }
     println!(
-        "config: {} (applies when dictation restarts; needs `waqy` on PATH)",
-        path.display()
+        "config: {} (applies when dictation restarts; {})",
+        path.display(),
+        if cfg!(feature = "wake-native") {
+            "runs in-process"
+        } else {
+            "this build needs `waqy` on PATH"
+        }
     );
     Ok(())
 }
@@ -141,6 +150,19 @@ pub fn handle(command: WakeCommand) -> Result<()> {
     let config = wake_config()?;
     let store = Store::new(wake_models::store_dir());
     match command {
+        WakeCommand::Enable | WakeCommand::Disable => {
+            let enabled = matches!(command, WakeCommand::Enable);
+            let before = wake_config()?;
+            ears::wake_settings::persist_enabled(
+                &ears::config::AppConfig::path()?,
+                before.enabled,
+                enabled,
+            )?;
+            println!(
+                "Wake listening {}. Applies on the next dictation client start.",
+                if enabled { "on" } else { "off" }
+            );
+        }
         WakeCommand::Catalog { json, catalog } => {
             let source = catalog_source(catalog, &config);
             let catalog = wake_models::load_catalog(&source)?;

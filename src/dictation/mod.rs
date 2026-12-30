@@ -146,6 +146,11 @@ pub enum ConnectionState {
 }
 
 /// Identity of the backend the engine talks to.
+///
+/// This is observed transport identity only: the URL the engine dialed, and what
+/// the connected server acknowledged for *this* session (engine id, offered
+/// engine list, model label, language codes). Nothing is inferred from an engine
+/// name; every value here was stated by the server on this connection.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BackendInfo {
     /// WebSocket URL.
@@ -154,6 +159,32 @@ pub struct BackendInfo {
     pub alias: Option<String>,
     /// Last measured WebSocket ping round trip.
     pub latency_ms: Option<u64>,
+    /// Engine id the server acknowledged on the active connection via
+    /// `enginechanged` (the `setengine` reply or the allocation announcement),
+    /// or via `status.engine`.
+    ///
+    /// `None` means unknown, never "no engine": older servers may not answer at
+    /// all, a legacy server may omit the field, and a switch the server rejected
+    /// leaves the previously acknowledged value untouched. The value is cleared
+    /// when the connection is replaced, so it can never describe an earlier
+    /// server. Do not use it to derive model, language or capability facts.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Exact language codes the active connection's engine advertised for a
+    /// live `setlanguage` (`capabilities.languages`). Empty means none was
+    /// offered: a fixed-language or legacy server. Cleared on reconnect.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Language the server confirmed with `languagechanged` on this
+    /// connection. A request alone never sets it. Cleared on reconnect.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Engines the connected server loaded and will accept in a live
+    /// `setengine` (`capabilities.engines`), each with its model label. Empty
+    /// means none was stated: a legacy server, or one whose fields predate the
+    /// catalogue. Never inferred from `engine`. Cleared on reconnect.
+    #[serde(default)]
+    pub engines: Vec<crate::EngineOffer>,
 }
 
 /// Completion of the old transcription stream is independent of local capture.
@@ -224,6 +255,8 @@ pub enum DictationEvent {
     /// A wake detector reported a mapped phrase and dictation was started.
     /// Evidence only: the same effect as the toggle hotkey.
     Wake { phrase: String, score: f32 },
+    /// Settings speaker test progress. Test wakes start nothing and are never logged.
+    SpeakerTrial(wake_speaker::trial::TrialEvent),
     /// Scalar audio envelope while capturing: no samples, text or identity.
     /// Sent at most ~50 times a second, for level displays only.
     AudioLevel {
@@ -257,6 +290,10 @@ pub enum DictationCommand {
     /// Partial/Utterance events. Nothing is typed, copied, retained or logged.
     /// Refused while dictation is already capturing; false ends the test.
     SetTestCapture(bool),
+    /// Settings speaker test: wakes are reported and their exact span scored against the
+    /// selected speaker, while every wake action, capture, typing and wake log is skipped.
+    /// Refused while capturing, without wake listening or without a selected speaker.
+    SetSpeakerTrial(bool),
     /// Discard pending words and pause.
     Cancel,
     /// Listener-owned discard, fenced to the generation stopped by that hold.
@@ -271,6 +308,10 @@ pub enum DictationCommand {
     /// Cycle automatic -> first profile -> ... -> automatic.
     CycleProfile,
     SetLanguage(String),
+    /// Switch the recognizer engine on the live connection (`setengine`); the
+    /// server confirms with `enginechanged` and new capabilities. `None` leaves
+    /// the server's default engine in place.
+    SetEngine(Option<String>),
     /// Switch how the toggle hotkey behaves (applied immediately).
     SetHotkeyMode(crate::config::DictationHotkeyMode),
     /// Switch whether Escape cancels pending words (applied immediately).
@@ -296,7 +337,7 @@ pub struct DictationOptions {
     pub server: Option<String>,
     /// Transcription language sent on connect.
     pub lang: Option<String>,
-    /// Engine name sent on connect (`kyutai`, `parakeet-rs`, ...).
+    /// Engine name sent on connect (`parakeet-rs`, `moonshine`, ...).
     pub engine: Option<String>,
     /// Audio codec override (`pcm` / `opus`).
     pub codec: Option<String>,
@@ -355,8 +396,12 @@ pub(crate) use vlog;
 pub(crate) struct Shared {
     capturing: Mutex<bool>,
     capture_generation: std::sync::atomic::AtomicU64,
+    /// Correlation only; prevents generation reuse across engine restarts in retained diagnostics.
+    capture_run_id: String,
     cancel_epoch: std::sync::atomic::AtomicU64,
     ptt_held: AtomicBool,
+    /// Stop token for immediate overlay dismissal on physical hotkey release.
+    hotkey_released_generation: AtomicU64,
     state: Mutex<DictationState>,
     hotkey_mode: Mutex<crate::config::DictationHotkeyMode>,
     hotkey_controller: Mutex<Option<hotkeys::HotkeyController>>,
@@ -377,6 +422,11 @@ pub(crate) struct Shared {
     wake_started: AtomicBool,
     /// Live wake sensitivity (`None` = the detector's own threshold).
     wake_threshold: Mutex<Option<f32>>,
+    /// Settings speaker test: wakes are scored, never acted upon.
+    speaker_trial: AtomicBool,
+    trial_seq: AtomicU64,
+    /// One wake span awaiting evaluation in test mode: (detector sample, trial seq).
+    trial_request: Mutex<Option<(u64, u64)>>,
 }
 
 impl Shared {
@@ -390,8 +440,10 @@ impl Shared {
         Self {
             capturing: Mutex::new(capturing),
             capture_generation: std::sync::atomic::AtomicU64::new(0),
+            capture_run_id: uuid::Uuid::new_v4().to_string(),
             cancel_epoch: std::sync::atomic::AtomicU64::new(0),
             ptt_held: AtomicBool::new(false),
+            hotkey_released_generation: AtomicU64::new(u64::MAX),
             state: Mutex::new(DictationState::Inactive),
             hotkey_mode: Mutex::new(config.hotkeys.mode),
             hotkey_controller: Mutex::new(None),
@@ -407,6 +459,39 @@ impl Shared {
             commands,
             wake_started: AtomicBool::new(false),
             wake_threshold: Mutex::new(config.dictation.wake.threshold),
+            speaker_trial: AtomicBool::new(false),
+            trial_seq: AtomicU64::new(0),
+            trial_request: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn speaker_trial_active(&self) -> bool {
+        self.speaker_trial.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_speaker_trial(&self, on: bool) {
+        self.speaker_trial.store(on, Ordering::SeqCst);
+        if !on {
+            self.trial_request.lock().unwrap().take();
+        }
+    }
+
+    /// Queue a test wake's span; a newer wake replaces an unevaluated older one.
+    pub(crate) fn request_speaker_trial(&self, at_sample: u64) -> u64 {
+        let seq = self.trial_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.trial_request.lock().unwrap() = Some((at_sample, seq));
+        seq
+    }
+
+    pub(crate) fn take_speaker_trial_request(&self) -> Option<(u64, u64)> {
+        self.trial_request.lock().unwrap().take()
+    }
+
+    /// Put back a request whose span has not been fed yet, unless a newer one arrived.
+    pub(crate) fn defer_speaker_trial_request(&self, request: (u64, u64)) {
+        let mut slot = self.trial_request.lock().unwrap();
+        if slot.is_none() && self.speaker_trial_active() {
+            *slot = Some(request);
         }
     }
 
@@ -510,6 +595,8 @@ impl Shared {
         }
         *capturing = false;
         let stopped_generation = self.capture_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.hotkey_released_generation
+            .store(stopped_generation, Ordering::SeqCst);
         if discard {
             self.hotkey_cancel_generation
                 .store(stopped_generation, Ordering::SeqCst);
@@ -715,6 +802,18 @@ impl DictationHandle {
 
     pub fn is_capturing(&self) -> bool {
         self.shared.is_capturing()
+    }
+
+    /// This capture ended by physical hotkey release: hide without ASR/linger.
+    /// Reading under the capture lock fences a newer wake or hold from an old stop.
+    pub fn hotkey_released(&self) -> bool {
+        let capturing = self.shared.capturing.lock().unwrap();
+        !*capturing
+            && self
+                .shared
+                .hotkey_released_generation
+                .load(Ordering::SeqCst)
+                == self.shared.capture_generation()
     }
 
     /// Current capture ownership token, including stop/restart transitions.

@@ -84,6 +84,61 @@ fn local_pause_has_pending_then_owned_confirmation_without_a_second_capture_edge
 }
 
 #[test]
+fn capture_privacy_is_lazy_and_fresh_for_each_observed_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = super::super::audio_history::tests::client_history(dir.path());
+    let tap = history.tap();
+    let (mut engine, _) = auto_pause_engine();
+    let _writer = pending(&mut engine, true);
+    engine.history = Some(history);
+    let (tx, rx) = unbounded();
+    let calls = std::cell::Cell::new(0);
+    let batch = |engine: &mut Engine| {
+        let flow = engine
+            .capture_batch_with(&rx, &mut None, |lang| {
+                assert_eq!(lang.as_deref(), Some("de"));
+                calls.set(calls.get() + 1);
+                CommitContext {
+                    app_binary: Some("synthetic".into()),
+                    secure_input: calls.get() == 2,
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+        assert_eq!(flow, None);
+        assert!(rx.is_empty());
+    };
+    tx.send(vec![0.0; 480]).unwrap();
+    batch(&mut engine);
+    assert_eq!(calls.get(), 0, "paused");
+    engine.shared.set_capturing(true);
+    batch(&mut engine);
+    assert_eq!(calls.get(), 0, "empty");
+    tx.send(vec![0.0; 480]).unwrap();
+    batch(&mut engine);
+    assert_eq!(calls.get(), 0, "new capture pending old finalization");
+
+    engine.finish_local_pause(true, None);
+    assert_eq!(engine.auto_pause.replay.len(), 1);
+    tx.send(vec![0.0; 480]).unwrap();
+    batch(&mut engine);
+    assert_eq!(calls.get(), 1, "unobserved replay plus live audio");
+    assert_eq!(tap.position(), 960);
+    engine.auto_pause.replay_observed = true;
+    engine.auto_pause.replay.push_back(vec![0.0; 480]);
+    batch(&mut engine);
+    assert_eq!(calls.get(), 1, "already observed");
+    tx.send(vec![0.0; 480]).unwrap();
+    batch(&mut engine);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(tap.position(), 960, "fresh Secure Input blocks retention");
+    engine.history = None;
+    tx.send(vec![0.0; 480]).unwrap();
+    batch(&mut engine);
+    assert_eq!(calls.get(), 2, "history disabled");
+}
+
+#[test]
 fn new_capture_command_buffers_unobserved_pcm_until_old_finalization_finishes() {
     let (mut engine, typed) = auto_pause_engine();
     let events = observe(&mut engine);
@@ -121,6 +176,24 @@ fn new_capture_command_buffers_unobserved_pcm_until_old_finalization_finishes() 
         "old text cannot enter a new capture generation"
     );
     assert!(events.try_iter().any(|event| matches!(event, DictationEvent::DeferredTranscript { text, confirmed: true, .. } if text == "old tail")));
+}
+
+#[test]
+fn revisable_previews_never_become_words_or_change_release_ownership() {
+    let (mut engine, typed) = auto_pause_engine();
+    let interim = serde_json::json!({"type":"interim","text":"stop dictation"});
+    assert_eq!(engine.handle_session_message(&interim).unwrap(), None);
+    assert!(engine.shared.is_capturing());
+    let _writer = pending(&mut engine, true);
+    assert_eq!(engine.handle_session_message(&interim).unwrap(), None);
+    assert!(typed.lock().unwrap().is_empty());
+    let final_text = serde_json::json!({"type":"final","text":"corrected number"});
+    for _ in 0..2 {
+        assert_eq!(engine.handle_session_message(&final_text).unwrap(), None);
+    }
+    let ack = serde_json::json!({"type":"drained","request_id":1});
+    engine.handle_session_message(&ack).unwrap();
+    assert_eq!(typed.lock().unwrap().trim(), "corrected number");
 }
 
 #[test]

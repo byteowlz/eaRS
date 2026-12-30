@@ -36,7 +36,7 @@ async function main() {
     CMAKE_BUILD_PARALLEL_LEVEL: jobs, RAYON_NUM_THREADS: jobs,
     CARGO_TARGET_DIR: resolve(output, "target"), ...(process.platform === "darwin" ? { MACOSX_DEPLOYMENT_TARGET: "14.0" } : {}) };
   // No server/Metal/CUDA feature, model download, installation or application launch.
-  await cargo(["build", "--locked", "--release", "-p", "eaRS", "--bin", "ears", "--bin", "ears-dictation", "--no-default-features", "--features", "client-vad"], source, env);
+  await cargo(["build", "--locked", "--release", "-p", "eaRS", "--bin", "ears", "--bin", "ears-dictation", "--no-default-features", "--features", "client-vad,speaker-fastdiar,wake-native,wake-models"], source, env);
   await cargo(["build", "--locked", "--release", "-p", "ears-ui", "--no-default-features"], source, env);
   if (process.platform !== "darwin") await cargo(["build", "--locked", "--release", "--manifest-path", join(source, "tools/desktop-installer/Cargo.toml")], source, env);
   const suffix = process.platform === "win32" ? ".exe" : "";

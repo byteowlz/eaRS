@@ -1,2 +1,3 @@
-This directory should contain short MP3 snippets used to prime the transcription model for other languages.
-Provide files named `esp.mp3`, `ger.mp3`, or `jap.mp3` with a few seconds of speech in Spanish, German or Japanese respectively.
+Short speech clips (Spanish, German, Japanese, Italian, Portuguese) with their
+transcripts. Demo and probe scripts stream them to a running server as sample audio;
+the server and clients do not read this directory at runtime.

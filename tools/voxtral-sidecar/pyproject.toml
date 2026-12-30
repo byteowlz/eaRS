@@ -1,0 +1,41 @@
+[project]
+name = "ears-voxtral-sidecar"
+version = "0.1.0"
+description = "Local multi-stream Voxtral Realtime sidecar for the eaRS server"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=1.26",
+    "soxr>=0.5",
+]
+
+[project.optional-dependencies]
+# Apple Silicon backend. Pinned: the packed batching engine reuses mlx-audio
+# 0.6.5 internals (StreamingMel, StreamingConvStem, decoder/encoder modules).
+mlx = [
+    "mlx==0.32.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-audio[stt]==0.6.5; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "soundfile>=0.12",
+]
+# NVIDIA path: adapter to a vLLM server's /v1/realtime WebSocket API.
+vllm = [
+    "websockets>=14",
+]
+
+[project.scripts]
+ears-voxtral-sidecar = "ears_voxtral_sidecar.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "soundfile>=0.12",
+    "websockets>=14",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

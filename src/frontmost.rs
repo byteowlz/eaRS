@@ -87,8 +87,8 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     platform::frontmost_app()
 }
 
-/// Lightweight application identity for capture privacy polling. Does not read
-/// a window title or walk Accessibility on macOS.
+/// Application identity for capture privacy polling. On macOS this skips
+/// window enumeration and Accessibility. Use frontmost_app for insertion.
 pub fn frontmost_app_identity() -> Option<FrontmostApp> {
     #[cfg(target_os = "macos")]
     {
@@ -216,9 +216,11 @@ mod platform {
         if !secure_input_active() {
             return false;
         }
-        let holder = secure_input_holder();
-        let other_app = holder.is_some_and(|h| Some(h) != target && is_regular_app(h));
-        super::secure_input_blocks(true, holder, target, other_app)
+        objc2::rc::autoreleasepool(|_| {
+            let holder = secure_input_holder();
+            let other_app = holder.is_some_and(|h| Some(h) != target && is_regular_app(h));
+            super::secure_input_blocks(true, holder, target, other_app)
+        })
     }
 
     /// Number of the front on-screen normal window of `pid` (no permission
@@ -263,29 +265,33 @@ mod platform {
         app_info(false)
     }
 
-    fn app_info(include_title: bool) -> Option<FrontmostApp> {
-        let workspace = NSWorkspace::sharedWorkspace();
-        let app = workspace.frontmostApplication()?;
-        let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
-        let name = app.localizedName().map(|s| s.to_string());
-        let binary = app
-            .executableURL()
-            .and_then(|url| url.path())
-            .and_then(|path| file_stem_of(&path.to_string()));
-        let pid = app.processIdentifier();
-        let window_title = if include_title && pid > 0 {
-            focused_window_title(pid)
-        } else {
-            None
-        };
-        let pid = u32::try_from(pid).ok();
-        Some(FrontmostApp {
-            bundle_id,
-            name,
-            binary,
-            window_title,
-            window_id: pid.and_then(front_window_number),
-            pid,
+    fn app_info(include_window: bool) -> Option<FrontmostApp> {
+        // The long-lived dictation worker has no AppKit event loop to drain
+        // autoreleased objects. Only owned Rust values leave the pool.
+        objc2::rc::autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let app = workspace.frontmostApplication()?;
+            let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+            let name = app.localizedName().map(|s| s.to_string());
+            let binary = app
+                .executableURL()
+                .and_then(|url| url.path())
+                .and_then(|path| file_stem_of(&path.to_string()));
+            let pid = app.processIdentifier();
+            let window_title = if include_window && pid > 0 {
+                focused_window_title(pid)
+            } else {
+                None
+            };
+            let pid = u32::try_from(pid).ok();
+            Some(FrontmostApp {
+                bundle_id,
+                name,
+                binary,
+                window_title,
+                window_id: pid.filter(|_| include_window).and_then(front_window_number),
+                pid,
+            })
         })
     }
 

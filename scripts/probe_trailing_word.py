@@ -9,12 +9,12 @@ after end-of-speech the LAST word is emitted by the server.
 Isolates the server-side emission latency (engine + boundary VAD) from the
 dictation client's own buffering: everything here is measured at the WebSocket,
 so the dictation client's 1.5s phrase-prefix hold is NOT included. Run the
-probe per engine (kyutai / parakeet-rs) to compare engines.
+probe per engine (parakeet-rs / moonshine) to compare engines.
 
 Usage:
     python3 scripts/probe_trailing_word.py --cases 300,600,1000
     python3 scripts/probe_trailing_word.py --engine parakeet-rs --cases 300,600,1000
-    python3 scripts/probe_trailing_word.py --engine kyutai --text "alpha bravo charlie now"
+    python3 scripts/probe_trailing_word.py --engine moonshine --text "alpha bravo charlie now"
     python3 scripts/probe_trailing_word.py --server ws://localhost:8765/ --voice ryan
 
 Requirements: websockets, numpy, ffmpeg on PATH, spqx on PATH, ears server running.
@@ -262,7 +262,7 @@ def main() -> int:
     parser.add_argument("--server", default="ws://localhost:8765/",
                         help="eaRS WebSocket URL (default: ws://localhost:8765/)")
     parser.add_argument("--engine", default=None,
-                        help="engine to select per connection (kyutai|parakeet-rs|...)")
+                        help="engine to select per connection (parakeet-rs|moonshine|...)")
     parser.add_argument("--cases", default="300,600,1000",
                         help="comma-separated trailing-silence durations in ms")
     parser.add_argument("--text", default=DEFAULT_TEXT,

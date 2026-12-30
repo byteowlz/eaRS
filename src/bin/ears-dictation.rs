@@ -10,9 +10,6 @@ use ears::dictation::DictationEvent;
 use ears::dictation::DictationOptions;
 use ears::dictation::InsertionMode;
 
-// Use the server's engine registry for CLI choices as well.
-type EngineArg = ears::server::EngineKind;
-
 #[derive(Debug, Parser)]
 #[command(name = "ears-dictation", version, about = "Dictation client for eaRS")]
 struct Args {
@@ -26,8 +23,10 @@ struct Args {
     )]
     lang: Option<String>,
 
-    #[arg(long, value_enum, help = "Select transcription engine")]
-    engine: Option<EngineArg>,
+    /// Server-side engine requested on connect. The server rejects engines it
+    /// has not loaded; this client build need not contain the engine.
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(ears::server::ENGINE_NAMES))]
+    engine: Option<String>,
 
     #[arg(
         short,
@@ -99,7 +98,7 @@ async fn main() -> Result<()> {
     let options = DictationOptions {
         server: args.server.clone(),
         lang: args.lang.clone(),
-        engine: args.engine.as_ref().map(|e| e.as_str().to_string()),
+        engine: args.engine.clone(),
         codec: args.codec.clone(),
         insertion_mode,
         escape_cancels: args.escape_cancels.then_some(true),

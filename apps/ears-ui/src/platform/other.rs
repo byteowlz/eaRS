@@ -52,6 +52,16 @@ pub fn position_preview(_window: &Window, _display: u32, _x: f32, _y: f32) -> bo
     false
 }
 
+/// No native frame to observe off macOS: reconciliation keeps the cached
+/// plan instead of moving windows blind.
+pub fn preview_target_origin(_window: &Window, _display: u32) -> Option<(f32, f32)> {
+    None
+}
+
+pub fn recentre_preview(_window: &Window, _display: u32) -> bool {
+    false
+}
+
 pub fn mouse_screen_position() -> Option<(f32, f32)> {
     None
 }

@@ -1,6 +1,6 @@
 schema = "ears.desktop-release/v1"
 role = "desktop-client"
-required_capabilities = ["client_vad"]
+required_capabilities = ["client_vad", "speaker_fastdiar", "wake_native", "wake_models"]
 server_is_separate = true
 models_bundled = false
 experimental_overlays = false

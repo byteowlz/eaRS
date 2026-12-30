@@ -1,4 +1,4 @@
-//! transcribe.cpp streaming model catalog.
+//! transcribe.cpp model catalog (streaming models, plus curated offline ones).
 //!
 //! The catalog is data, not compiled judgment: [`catalog.json`] is generated
 //! from the `handy-computer` Hugging Face org (see `scripts/gen_catalog.py`)
@@ -23,7 +23,8 @@ pub struct CatalogModel {
     pub name: String,
     /// e.g. "English" or "Multilingual (28)".
     pub languages: String,
-    /// Whether the model streams (required for live dictation).
+    /// Whether the model streams. Offline models decode each utterance at its
+    /// end: dictation works, but without interim text.
     pub streaming: bool,
     /// Default quant fetched when the slug is used without `@QUANT`.
     pub default_quant: String,

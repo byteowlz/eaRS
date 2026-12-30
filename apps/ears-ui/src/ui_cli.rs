@@ -40,6 +40,7 @@ const OPTIONS: &[&str] = &[
     "--preview-settings-mic-missing",
     "--preview-settings-appearance",
     "--preview-settings-voice",
+    "--preview-settings-speaker",
     "--preview-settings-minimum",
     "--preview-settings-light",
     "--preview-settings-wide",

@@ -18,6 +18,11 @@ build-release:
 check:
     cargo check --all-features
 
+# Cohere Redux integration tests; no model download.
+test-cohere-redux:
+    cargo test --locked --no-default-features --features cohere-redux --lib server::
+    uv run --python 3.12 --script tools/cohere-redux-sidecar/redux.py --self-test
+
 # Ordinary builds select the pinned repaired runtime through Cargo's local patch.
 check-moonshine-vendor:
     CARGO_BUILD_JOBS=2 cargo check --locked --features moonshine
@@ -32,9 +37,31 @@ test-moonshine-vendor:
 compare-moonshine-segmentation model wav profile="current":
     cargo run --locked --features moonshine --example moonshine-segmentation-compare -- --model "$1" --wav "$2" --profile "$3"
 
+# Keep qualification builds separate from a binary pinned by a live recipe.
+qualify-moonshine-segmentation:
+    CARGO_TARGET_DIR=target/segmentation-qualification CARGO_BUILD_JOBS=2 cargo check --locked --features moonshine --example moonshine-segmentation-compare
+    CARGO_TARGET_DIR=target/segmentation-qualification CARGO_BUILD_JOBS=2 cargo test --locked --features moonshine --example moonshine-segmentation-compare
+    CARGO_TARGET_DIR=target/segmentation-qualification CARGO_BUILD_JOBS=2 cargo build --locked --release --features moonshine --example moonshine-segmentation-compare
+
+# Optional management pairing/auth: synthetic HTTPS only, no models or microphone.
+management-test:
+    cargo check --locked --all-targets
+    cargo test --locked --lib management:: -- --test-threads=2
+    cargo test --locked --bin ears management_cli::
+    cargo test --locked --test management_cli
+
 # eaRS companion UI unit tests
 ui-test:
     cargo test -p ears-ui --locked
+
+# Approved r3 geometry/interactions plus shared wake-intent and identity seams
+ui-settings-receiver-test:
+    cargo check --all-targets --features client-vad --locked
+    cargo test -p ears-ui --locked
+    cargo test --lib --features client-vad --locked wake_settings
+    cargo test --lib --features client-vad --locked config_edit
+    cargo test --lib --features client-vad --locked dictation::engine::recognizer_tests
+    cargo test --test wake_toggle_cli --features client-vad --locked
 
 # Headless font/CLI contract checks; no engine, event loop or native windows
 ui-presentation-check:
@@ -200,8 +227,6 @@ install:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        # Use system sentencepiece on Linux
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     echo ""
@@ -224,39 +249,14 @@ check-deps:
     
     # Detect OS
     if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-        # Linux: requires system sentencepiece to avoid protobuf conflicts
-        if command -v apt-get &> /dev/null; then
-            # Debian/Ubuntu
-            if ! pkg-config --exists sentencepiece; then
-                echo "Installing sentencepiece..."
-                sudo apt-get update
-                sudo apt-get install -y libsentencepiece-dev sentencepiece
-            else
-                echo "✓ sentencepiece already installed"
-            fi
-        elif command -v dnf &> /dev/null; then
-            # Fedora/RHEL
-            if ! pkg-config --exists sentencepiece; then
-                echo "Installing sentencepiece..."
-                sudo dnf install -y sentencepiece-devel
-            else
-                echo "✓ sentencepiece already installed"
-            fi
-        elif command -v pacman &> /dev/null; then
-            # Arch Linux
-            if ! pkg-config --exists sentencepiece; then
-                echo "Installing sentencepiece..."
-                sudo pacman -S --noconfirm sentencepiece
-            else
-                echo "✓ sentencepiece already installed"
-            fi
-        else
-            echo "⚠ Unsupported Linux distribution. Please install sentencepiece manually."
+        # Linux: kaudio links the system Opus library through pkg-config.
+        if ! pkg-config --exists opus 2>/dev/null; then
+            echo "⚠ libopus development files not found (Debian: libopus-dev, Fedora: opus-devel, Arch: opus)"
             exit 1
         fi
+        echo "✓ Linux build dependencies found"
     elif [[ "$OSTYPE" == "darwin"* ]]; then
-        # macOS: sentencepiece is compiled from source (static linking), but
-        # kaudio's opus dependency should use Homebrew's libopus. If opus is
+        # macOS: kaudio's opus dependency should use Homebrew's libopus. If opus is
         # missing, audiopus_sys falls back to its bundled Opus CMake project,
         # which fails with CMake 4 because that upstream project still declares
         # an ancient cmake_minimum_required version.
@@ -276,10 +276,8 @@ check-deps:
         else
             echo "✓ macOS build dependencies already installed"
         fi
-        echo "✓ macOS detected - sentencepiece will be compiled from source"
     elif [[ "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
-        # Windows: sentencepiece is compiled from source (static linking)
-        echo "✓ Windows detected - sentencepiece will be compiled from source"
+        echo "✓ Windows detected - no extra system libraries required"
     else
         echo "⚠ Unsupported OS: $OSTYPE"
         exit 1
@@ -355,7 +353,6 @@ install-all:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
         
     elif [[ "$OSTYPE" == "darwin"* ]]; then
         # macOS: Check for Apple Silicon
@@ -517,8 +514,6 @@ install-ears:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        # Use system sentencepiece on Linux
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     # Run the interactive install script
@@ -559,7 +554,6 @@ install-ears-features features:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     cargo install --locked --path . --force --features {{features}}
@@ -567,7 +561,7 @@ install-ears-features features:
         *,moonshine,*) bash ./scripts/install-moonshine-runtime.sh ;;
     esac
 
-# Install ears with default features (CPU only)
+# Install ears with default features (CPU parakeet-rs Nemotron)
 install-ears-default:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -582,7 +576,6 @@ install-ears-default:
             export WEBKIT_DISABLE_COMPOSITING_MODE=0
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     cargo install --locked --path . --force
@@ -625,12 +618,11 @@ install-ears-cuda:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     cargo install --locked --path . --force --features nvidia
 
-# Install ears with Kyutai CUDA + parakeet-rs Nemotron
+# Install ears with CUDA-accelerated parakeet-rs Nemotron
 # (kept under the old recipe name for compatibility)
 install-ears-cuda-parakeet:
     #!/usr/bin/env bash
@@ -661,7 +653,6 @@ install-ears-cuda-parakeet:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     cargo install --locked --path . --force --features nvidia,parakeet-rs
@@ -697,10 +688,37 @@ install-ears-parakeet:
             export WEBKIT_ENABLE_MEDIA_STREAM=1
         fi
         
-        export SENTENCEPIECE_SYS_USE_PKG_CONFIG=1
     fi
     
     cargo install --locked --path . --force --features parakeet-rs
+
+# === Voxtral Realtime sidecar (tools/voxtral-sidecar, docs/voxtral.md) ===
+
+# Python env for the sidecar; macOS arm64 gets the MLX backend
+voxtral-sidecar-install:
+    uv sync --locked --project tools/voxtral-sidecar --extra mlx --extra vllm
+
+# Explicit model install (about 6 GB into the HF cache); serve never downloads
+voxtral-sidecar-fetch-model:
+    uv run --locked --project tools/voxtral-sidecar ears-voxtral-sidecar fetch-model
+
+# Is the pinned model installed? Never downloads.
+voxtral-sidecar-check-model:
+    HF_HUB_OFFLINE=1 uv run --locked --project tools/voxtral-sidecar ears-voxtral-sidecar check-model
+
+# Run a sidecar by hand, e.g. `just voxtral-sidecar-serve unix:/tmp/vx/s.sock`
+voxtral-sidecar-serve listen *args:
+    HF_HUB_OFFLINE=1 uv run --locked --project tools/voxtral-sidecar ears-voxtral-sidecar serve --listen "{{listen}}" {{args}}
+
+# Protocol + vLLM adapter tests (fake backends; no model, no network)
+voxtral-sidecar-test:
+    cd tools/voxtral-sidecar && uv run --locked pytest -q
+
+# Rust engine tests: fake sidecar, real WebSocket path, spawned Python sidecar
+voxtral-engine-test: voxtral-sidecar-test
+    CARGO_BUILD_JOBS=2 cargo check --locked --features voxtral
+    CARGO_BUILD_JOBS=2 cargo check --locked --no-default-features --features voxtral
+    EARS_VOXTRAL_SIDECAR_BIN="$PWD/tools/voxtral-sidecar/.venv/bin/ears-voxtral-sidecar" CARGO_BUILD_JOBS=2 cargo test --locked --features voxtral --lib server::voxtral
 
 # === Offline ModernBERT adapter experiment (not connected to dictation) ===
 
@@ -750,6 +768,48 @@ test-speaker-gate:
 check-speaker-gate:
     cargo check -p eaRS --no-default-features
     cargo check -p eaRS --no-default-features --features speaker-voqx
+    cargo check -p eaRS --no-default-features --features speaker-fastdiar
+
+# Deterministic phrase/window provider and exact-resampling contracts; no model/microphone.
+test-speaker-fastdiar:
+    cargo test --locked --no-default-features --features speaker-fastdiar --lib speaker_gate
+    cargo test --locked --no-default-features --features speaker-fastdiar --test speaker_gate_fastdiar
+
+# Generated signals only. Caller supplies a compatible ORT_DYLIB_PATH.
+test-speaker-fastdiar-model model:
+    VOQX_FASTDIAR_MODEL="{{model}}" cargo test --locked --no-default-features --features speaker-fastdiar --test speaker_gate_fastdiar -- --ignored
+
+# Stage a private catalog and separate wake/stop releases; no installation or activation.
+wake-pack source out +heads:
+    bun scripts/release/wake-pack.ts "$@"
+
+test-wake-pack:
+    bun test scripts/release/wake-pack.test.ts
+
+# Metadata-only live wake/history clock links and read-only endpoint report.
+test-wake-timing:
+    cargo check --locked --all-targets --features client-vad,speaker-fastdiar
+    cargo test --locked --features client-vad,speaker-fastdiar --lib dictation::audio_history
+    cargo test --locked --features client-vad,speaker-fastdiar --lib dictation::wake
+    cargo test --locked --features client-vad,speaker-fastdiar --lib wake_started_utterance_drops_the_phrase
+    bun test tools/wake-timing.test.mjs
+
+# Native wake annotation/config/CLI contracts; generated signals only, no microphone.
+test-speaker-local:
+    cargo check --locked --all-targets --features client-vad,speaker-fastdiar
+    cargo test --locked --features client-vad,speaker-fastdiar --lib dictation::wake
+    cargo test --locked --features client-vad,speaker-fastdiar --bin ears speaker_cli::
+    cargo test --locked --features client-vad,speaker-fastdiar --test wake_speaker_local
+    cargo test --locked --features client-vad,speaker-fastdiar --test speaker_gate_fastdiar
+
+# Explicit local graph and trusted ORT_DYLIB_PATH; recognition-only synthetic registry.
+test-speaker-local-model model:
+    VOQX_FASTDIAR_MODEL="{{model}}" cargo test --locked --features client-vad,speaker-fastdiar --test wake_speaker_local -- --ignored
+
+# Exact shared-capture span through the persistent speaker worker and real CPU graph.
+# No default ASR/server features, microphone, private recordings or filtering required.
+test-speaker-worker-model model:
+    VOQX_FASTDIAR_MODEL="{{model}}" cargo test --locked --no-default-features --features client-vad,speaker-fastdiar --lib real_cpu_worker_annotates_the_exact_shared_capture_span -- --ignored
 
 # Client-side VAD mechanism; no microphone or model required.
 test-client-vad:

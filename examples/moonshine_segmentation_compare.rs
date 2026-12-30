@@ -2,10 +2,14 @@
 #[allow(dead_code)]
 #[path = "../src/server/vad.rs"]
 mod boundary_vad;
+#[path = "../src/server/moonshine/gain.rs"]
+mod gain;
+#[path = "segmentation_compare/revision_guard.rs"]
+mod revision_guard;
 #[path = "segmentation_compare/segmenter.rs"]
 mod segmenter;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use moonshine_rs::{ModelArch, Transcriber, TranscriberOptions, Transcript};
 use segmenter::{Crop, Region, Segmenter};
@@ -25,6 +29,8 @@ const RATE: usize = 24_000;
 enum Profile {
     Current,
     Merge800,
+    /// Keep current text if merged decoding loses recognized acronyms/numbers.
+    GuardedMerge,
 }
 
 /// Streaming architecture of the explicit bundle; must match the files.
@@ -58,6 +64,15 @@ struct Args {
     packet_ms: usize,
     #[arg(long, default_value_t = 2000)]
     tail_ms: usize,
+    /// Experimental: merge800 only. Retained pre/post speech margins.
+    #[arg(long, default_value_t = 200)]
+    margin_ms: usize,
+    /// Experimental: merge800 only. Hold before finalizing a completed region.
+    #[arg(long, default_value_t = 800)]
+    hold_ms: usize,
+    /// Boost modulated, low-level input before boundary detection and decoding.
+    #[arg(long)]
+    adaptive_gain: bool,
 }
 
 #[derive(Serialize)]
@@ -200,9 +215,11 @@ fn merge800(
     decoder: &Transcriber,
     audio: &[f32],
     packet: usize,
+    hold_ms: usize,
+    margin_ms: usize,
 ) -> Result<Capture> {
     let mut result = Capture::default();
-    let mut coordinator = Segmenter::new(RATE);
+    let mut coordinator = Segmenter::with_timing(RATE, hold_ms, margin_ms);
     let mut stream = detector.create_stream()?;
     let mut available = 0;
     for chunk in audio.chunks(packet) {
@@ -246,6 +263,9 @@ fn main() -> Result<()> {
     if rate != RATE as u32 {
         audio = kaudio::resample(&audio, rate as usize, RATE)?;
     }
+    if args.adaptive_gain {
+        gain::AdaptiveGain::new().apply(&mut audio);
+    }
     let source_samples = audio.len();
     let last_energy_s = last_energy_activity(&audio);
     audio.resize(audio.len() + args.tail_ms * RATE / 1000, 0.0);
@@ -259,6 +279,10 @@ fn main() -> Result<()> {
                 current(&model, &audio, args.packet_ms * RATE / 1000)?,
                 load_s,
             )
+        }
+        Profile::GuardedMerge => {
+            println!("{}", revision_guard::run(&args)?);
+            return Ok(());
         }
         Profile::Merge800 => {
             let detector = load(
@@ -278,7 +302,14 @@ fn main() -> Result<()> {
             )?;
             let load_s = loading.elapsed().as_secs_f64();
             (
-                merge800(&detector, &decoder, &audio, args.packet_ms * RATE / 1000)?,
+                merge800(
+                    &detector,
+                    &decoder,
+                    &audio,
+                    args.packet_ms * RATE / 1000,
+                    args.hold_ms,
+                    args.margin_ms,
+                )?,
                 load_s,
             )
         }
@@ -312,7 +343,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::to_string(&serde_json::json!({
-            "profile":args.profile,"arch":args.arch,"packet_ms":args.packet_ms,"tail_ms":args.tail_ms,"input_sha256":digest(&args.wav)?,
+            "profile":args.profile,"arch":args.arch,"adaptive_gain":args.adaptive_gain,"hold_ms":args.hold_ms,"margin_ms":args.margin_ms,"packet_ms":args.packet_ms,"tail_ms":args.tail_ms,"input_sha256":digest(&args.wav)?,
             "model_files":models,"source_seconds":source_samples as f64/RATE as f64,"last_energy_s":last_energy_s,
             "final_delay_proxy_s":final_delay_proxy_s,"inference_s":result.0.inference_s,"load_s":result.1,
             "text":text,"events":result.0.events,"runtime":moonshine_rs::get_version(),

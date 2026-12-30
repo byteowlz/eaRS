@@ -75,6 +75,8 @@ pub struct AppModel {
     pub last_utterance: Option<String>,
     /// Latest generation-owned text deliberately not inserted; private RAM only.
     pub deferred_transcript: Option<(u64, String, bool)>,
+    /// Settings speaker test progress, drained by Settings. Bounded; nothing is persisted.
+    pub speaker_trial: std::collections::VecDeque<ears::dictation::wake_speaker::trial::TrialEvent>,
     pub last_prompt: Option<String>,
     pub speech_active: bool,
     pub preview_status: crate::transcript_preview::PreviewStatus,
@@ -84,12 +86,17 @@ pub struct AppModel {
     /// Recent scalar levels for the waveform indicator (newest last).
     pub levels: std::collections::VecDeque<u8>,
     pub finalizing_since: Option<Instant>,
+    /// A paused capture can still own a draining transcription stream.
+    pub(crate) pending_finalizations: std::collections::BTreeSet<u64>,
     pub error: Option<UiError>,
     pub profile: Option<String>,
     pub profile_pinned: bool,
     pub profiles: ProfilesConfig,
     pub insertion_mode: InsertionMode,
     pub language: Option<String>,
+    /// Requested recognizer engine; the server's `enginechanged` states what is
+    /// actually running. Distinct from `engine` (the dictation handle).
+    pub requested_engine: Option<String>,
     pub hotkey_mode: DictationHotkeyMode,
     pub reduce_motion: bool,
     /// Last time the island had something to show; drives the linger timer.
@@ -116,6 +123,8 @@ impl AppModel {
             input_active: None,
             input_error: None,
             insertion_mode: ui.dictation.insertion_mode,
+            language: ui.dictation.language.clone(),
+            requested_engine: ui.dictation.engine.clone(),
             hotkey_mode,
             core,
             configuration_is_preview: false,
@@ -132,6 +141,7 @@ impl AppModel {
             audio_history: false,
             last_utterance: None,
             deferred_transcript: None,
+            speaker_trial: Default::default(),
             last_prompt: None,
             speech_active: false,
             preview_status: crate::transcript_preview::PreviewStatus::Inactive,
@@ -139,11 +149,11 @@ impl AppModel {
             idle_progress: None,
             levels: Default::default(),
             finalizing_since: None,
+            pending_finalizations: Default::default(),
             error: None,
             profile: None,
             profile_pinned: false,
             profiles,
-            language: None,
             reduce_motion: false,
             last_activity: Instant::now(),
             generation: 0,
@@ -184,6 +194,15 @@ impl AppModel {
             age,
             self.ui.overlay.word_fade && self.ui.overlay.motion_enabled(self.reduce_motion),
         )
+    }
+
+    pub(crate) fn recognizer_change_allowed(&self) -> bool {
+        !self.is_capturing()
+            && !self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.is_capturing())
+            && self.pending_finalizations.is_empty()
     }
 
     pub fn engine_running(&self) -> bool {
@@ -246,7 +265,16 @@ impl AppModel {
                 }
             }
             // ASR completion never changes capture/wake state or extends island activity.
-            DictationEvent::Finalization { .. } => {}
+            DictationEvent::Finalization {
+                capture_generation,
+                state,
+            } => {
+                if state == ears::dictation::FinalizationState::Pending {
+                    self.pending_finalizations.insert(capture_generation);
+                } else {
+                    self.pending_finalizations.remove(&capture_generation);
+                }
+            }
             DictationEvent::DeferredTranscript {
                 capture_generation,
                 text,
@@ -364,6 +392,12 @@ impl AppModel {
             DictationEvent::PromptReady { text } => {
                 self.last_prompt = Some(text);
             }
+            DictationEvent::SpeakerTrial(event) => {
+                if self.speaker_trial.len() >= 64 {
+                    self.speaker_trial.pop_front();
+                }
+                self.speaker_trial.push_back(event);
+            }
             DictationEvent::Error { message } => {
                 let lower = message.to_lowercase();
                 let kind = if lower.contains("microphone") || lower.contains("audio input") {
@@ -382,6 +416,9 @@ impl AppModel {
                 error,
             } => self.on_input_device(requested, active, error),
             DictationEvent::Stopped => {
+                self.pending_finalizations.clear();
+                self.backend = None;
+                self.connection = ConnectionState::Disconnected;
                 self.engine_stopped = true;
                 self.state = DictationState::Inactive;
                 self.speech_active = false;
@@ -522,10 +559,38 @@ impl AppModel {
         cx.notify();
     }
 
+    /// Request a recognition language live and keep it for the next start.
+    /// The server applies it from the next phrase; Settings shows its
+    /// `languagechanged` confirmation separately from this request.
     pub fn set_language(&mut self, lang: String, cx: &mut Context<Self>) {
         self.language = Some(lang.clone());
+        self.ui.dictation.language = Some(lang.clone());
         self.send(DictationCommand::SetLanguage(lang));
+        self.save_ui();
         cx.notify();
+    }
+
+    /// Request a recognizer engine live and keep it for the next start. Only an
+    /// engine the connected server listed is requested; Settings shows what the
+    /// server confirms with `enginechanged`, never this request on its own.
+    pub fn set_engine(&mut self, engine: String, cx: &mut Context<Self>) {
+        self.requested_engine = Some(engine.clone());
+        self.ui.dictation.engine = Some(engine.clone());
+        self.send(DictationCommand::SetEngine(Some(engine)));
+        self.save_ui();
+        cx.notify();
+    }
+
+    /// Re-read profiles.toml for the Settings list. The engine hot-reloads the
+    /// same file itself; a parse error keeps the previous list.
+    pub fn reload_profiles(&mut self, cx: &mut Context<Self>) {
+        if self.configuration_is_preview {
+            return;
+        }
+        if let Ok(profiles) = ProfilesConfig::load() {
+            self.profiles = profiles;
+            cx.notify();
+        }
     }
 
     /// Ask the engine to re-read dictionaries and profiles, and refresh the
@@ -636,6 +701,20 @@ mod input_tests {
         assert!(model.core.dictation.input_device.is_none());
     }
 
+    #[test]
+    fn recognizer_changes_wait_for_capture_and_every_pending_finalization() {
+        let mut model = preview();
+        assert!(model.recognizer_change_allowed());
+        model.state = DictationState::Listening;
+        assert!(!model.recognizer_change_allowed());
+        model.state = DictationState::Inactive;
+        model.pending_finalizations.extend([41, 42]);
+        assert!(!model.recognizer_change_allowed());
+        model.pending_finalizations.remove(&41);
+        assert!(!model.recognizer_change_allowed());
+        model.pending_finalizations.remove(&42);
+        assert!(model.recognizer_change_allowed());
+    }
     #[test]
     fn startup_reports_show_the_device_without_changing_preferences() {
         let mut model = preview();

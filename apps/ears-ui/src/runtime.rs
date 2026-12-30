@@ -78,6 +78,12 @@ fn engine_options(model: &AppModel) -> DictationOptions {
         insertion_mode: ui.insertion_mode,
         escape_cancels: Some(ui.escape_cancels),
         profiles: ui.profiles,
+        lang: ui.language.clone(),
+        engine: ui
+            .engine
+            .as_ref()
+            .map(|engine| engine.trim().to_string())
+            .filter(|engine| !engine.is_empty()),
         verbose: std::env::var_os("EARS_UI_VERBOSE").is_some(),
         write_pid_file: true,
         ..DictationOptions::default()
@@ -136,6 +142,12 @@ pub fn start_engine(cx: &mut App) {
 }
 
 pub fn restart_engine(cx: &mut App) {
+    stop_engine(cx);
+    start_engine(cx);
+}
+
+/// Stop this UI's dictation engine and release its microphone. `start_engine` resumes it.
+pub fn stop_engine(cx: &mut App) {
     let model = model(cx);
     let old = model.update(cx, |m, cx| {
         let handle = m.engine.take();
@@ -143,6 +155,9 @@ pub fn restart_engine(cx: &mut App) {
             h.shutdown();
         }
         m.engine_stopped = true;
+        m.backend = None;
+        m.connection = ears::dictation::ConnectionState::Connecting;
+        m.connection_message = None;
         cx.notify();
         handle
     });
@@ -158,7 +173,6 @@ pub fn restart_engine(cx: &mut App) {
             let _ = thread.join();
         });
     }
-    start_engine(cx);
 }
 
 /// If the engine thread exited, surface its error (e.g. no Accessibility

@@ -2,10 +2,19 @@
 //!
 //! Uses the stateful cache-aware Nemotron streaming model from `parakeet-rs`.
 //! Each session owns an independent `Nemotron` decoder state while the ONNX
-//! session is shared through a single `NemotronHandle`. Mic audio arrives from
-//! the server at 24 kHz and is resampled to 16 kHz; 560 ms chunks are fed to
-//! `Nemotron::transcribe_chunk`, which returns finalized text deltas that we
-//! emit as eaRS `Word` events.
+//! session is shared through a single `NemotronHandle` behind one model mutex.
+//! Mic audio arrives from the server at 24 kHz and is resampled to 16 kHz;
+//! 560 ms chunks are fed to `Nemotron::transcribe_chunk`, which returns
+//! finalized text deltas that we emit as eaRS `Word` events.
+//!
+//! The shared model mutex serializes every chunk decode, so the engine's
+//! real-time capacity is exactly `0.56 s / mean chunk service time`. Sessions
+//! are admitted only while that measured capacity can still serve every
+//! active stream (trx-vfq5.9): excess connections are refused up front
+//! instead of admitted and degraded. `--parakeet-rs-threads` raises the
+//! shared session's ONNX intra-op threads (default 4), which raises capacity
+//! on many-core hosts; per-session model copies would cost ~2.5 GB of weights
+//! each and are deliberately not offered.
 //!
 //! See reports/parakeet-rs-spike/streaming_models_report.md for the model
 //! benchmarks that selected Nemotron over the 120M EOU model.
@@ -19,6 +28,7 @@ use parakeet_rs::{Nemotron, NemotronHandle, NemotronMode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::server::engine::{Engine, EngineKind, EngineSession, queue_command};
+use crate::server::resample::StreamResampler;
 use crate::server::{SessionSink, current_timestamp};
 use crate::{TranscriptionOptions, TranscriptionSink, WebSocketMessage, WordTimestamp};
 
@@ -27,8 +37,200 @@ const NEMOTRON_SAMPLE_RATE: usize = 16_000;
 /// Nemotron streaming chunk: 560 ms at 16 kHz (matches the upstream example
 /// and parakeet-rs's CHUNK_SIZE mel-frame schedule).
 const CHUNK_SAMPLES_16K: usize = 8_960;
-/// kaudio resampler needs a minimum input window; 1.6k floor.
-const RESAMPLE_MIN_SAMPLES: usize = 1_600;
+/// Audio seconds represented by one model chunk.
+const CHUNK_AUDIO_SECS: f64 = CHUNK_SAMPLES_16K as f64 / NEMOTRON_SAMPLE_RATE as f64;
+/// Fraction of the measured real-time capacity that admission treats as
+/// usable. The rest absorbs service-time drift (host load, prompt variants).
+const ADMISSION_MARGIN: f64 = 0.85;
+/// EMA weight for each clean service-time sample.
+const SERVICE_EMA_ALPHA: f64 = 0.25;
+
+/// Measured streaming capacity of the shared ONNX model (trx-vfq5.9).
+///
+/// All sessions share one `Arc<Mutex<NemotronModel>>`, so chunk decodes run
+/// strictly serially: the engine serves `chunk_secs / mean service time`
+/// real-time streams. The tracker keeps an EMA of clean service times —
+/// samples that started with no other session inside the model and ended
+/// with none waiting behind it — seeded by a startup calibration, and
+/// derives the real-time capacity from it. Contended samples are ignored:
+/// their wall time includes lock waits and would understate capacity.
+#[derive(Default)]
+pub(super) struct CapacityTracker {
+    /// Sessions currently inside `transcribe_chunk` (at most one holds the
+    /// model; the others are waiting on the mutex).
+    inflight: std::sync::atomic::AtomicUsize,
+    /// EMA of clean per-chunk service times, nanoseconds. 0 = unmeasured.
+    service_ema_ns: std::sync::atomic::AtomicU64,
+}
+
+impl CapacityTracker {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark a chunk decode starting. Returns true when no other session was
+    /// inside the model at call time, i.e. the sample can be a clean service
+    /// time.
+    fn begin_decode(&self) -> bool {
+        self.inflight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            == 0
+    }
+
+    /// Close a decode started by [`Self::begin_decode`]; `elapsed` is that
+    /// call's wall time. The sample feeds the EMA only when the call started
+    /// uncontended and ended with no session queued behind it.
+    fn end_decode(&self, clean_start: bool, elapsed: std::time::Duration) {
+        let still_inside = self
+            .inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if clean_start && still_inside == 1 {
+            self.observe_service(elapsed);
+        }
+    }
+
+    fn observe_service(&self, elapsed: std::time::Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        let mut current = self
+            .service_ema_ns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            // The value is always the bit pattern of an f64 nanosecond count.
+            let next = if current == 0 {
+                (ns as f64).to_bits()
+            } else {
+                let ema = f64::from_bits(current);
+                (ema * (1.0 - SERVICE_EMA_ALPHA) + ns as f64 * SERVICE_EMA_ALPHA).to_bits()
+            };
+            match self.service_ema_ns.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Seed the EMA from the startup calibration; keeps an existing value
+    /// (live samples are fresher than a re-run's would be).
+    fn seed_service(&self, elapsed: std::time::Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        self.service_ema_ns
+            .compare_exchange(
+                0,
+                (ns as f64).to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .ok();
+    }
+
+    /// Measured real-time capacity: how many 1.0x streams this engine can
+    /// serve before chunk decodes stop keeping pace. `None` while unmeasured
+    /// (admission then falls back to `--max-sessions` alone).
+    fn real_time_capacity(&self) -> Option<f64> {
+        let ema_ns = f64::from_bits(
+            self.service_ema_ns
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        (ema_ns > 0.0).then(|| CHUNK_AUDIO_SECS * 1e9 / ema_ns)
+    }
+}
+
+/// Why a session allocation was refused. Maps to the existing `Ok(None)`
+/// refusal path; the reason is server-log only.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    HardCap,
+    StreamingCapacity { active: usize, capacity_rt: f64 },
+}
+
+impl Refusal {
+    fn describe(&self) -> String {
+        match *self {
+            Refusal::HardCap => "--max-sessions reached".to_string(),
+            Refusal::StreamingCapacity {
+                active,
+                capacity_rt,
+            } => format!(
+                "measured streaming capacity {capacity_rt:.2}x real time cannot serve \
+                 {active} streams at the {:.0}% admission margin",
+                ADMISSION_MARGIN * 100.0
+            ),
+        }
+    }
+}
+
+/// Admission decision for a session whose permit is already accounted in
+/// `active`. Refuses when the measured real-time capacity (times the
+/// admission margin) can no longer serve every active stream at 1.0x.
+fn admission_decision(active: usize, capacity_rt: Option<f64>, margin: f64) -> Result<(), Refusal> {
+    match capacity_rt {
+        Some(capacity) if active as f64 > capacity * margin => Err(Refusal::StreamingCapacity {
+            active,
+            capacity_rt: capacity,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Acquire one session permit under the hard cap and the measured-capacity
+/// admission rule. `Ok` carries the permit and counts the new session; `Err`
+/// reports the refusal and holds no permit. Decisions are serialized by
+/// `lock` so the active count stays exact under concurrent connects.
+fn admit_session(
+    lock: &std::sync::Mutex<()>,
+    semaphore: &Arc<Semaphore>,
+    max_sessions: usize,
+    capacity_rt: Option<f64>,
+    margin: f64,
+) -> Result<OwnedSemaphorePermit, Refusal> {
+    let _guard = match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let permits_before = semaphore.available_permits();
+    if permits_before == 0 {
+        return Err(Refusal::HardCap);
+    }
+    let permit = semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Refusal::HardCap)?;
+    let active = max_sessions - permits_before + 1;
+    if let Err(refusal) = admission_decision(active, capacity_rt, margin) {
+        drop(permit);
+        return Err(refusal);
+    }
+    Ok(permit)
+}
+
+/// Streams a decoded chunk through the shared capacity tracker. Production
+/// wiring only; the session loop and its deterministic tests keep working
+/// with untracked decoders.
+struct TrackedDecoder<'a, D: StreamingDecoder> {
+    inner: D,
+    tracker: &'a CapacityTracker,
+}
+
+impl<D: StreamingDecoder> StreamingDecoder for TrackedDecoder<'_, D> {
+    fn transcribe_chunk(&mut self, chunk: &[f32]) -> Result<String> {
+        let clean_start = self.tracker.begin_decode();
+        let started = std::time::Instant::now();
+        let result = self.inner.transcribe_chunk(chunk);
+        self.tracker.end_decode(clean_start, started.elapsed());
+        result
+    }
+    fn set_target_lang(&mut self, lang: &str) -> Result<()> {
+        self.inner.set_target_lang(lang)
+    }
+    fn reset(&mut self) {
+        self.inner.reset()
+    }
+}
 
 const HF_REPO: &str = "altunenes/parakeet-rs";
 const HF_MULTILINGUAL_DIR: &str = "nemotron-3.5-asr-streaming-0.6b-onnx";
@@ -39,6 +241,18 @@ const MODEL_FILES: [&str; 4] = [
     "decoder_joint.onnx",
     "tokenizer.model",
 ];
+
+/// Where the multilingual model is cached when parakeet-rs is the default
+/// engine and no model directory was configured: next to the HF hub cache,
+/// like Moonshine's base model. Files are fetched on first use.
+pub fn default_model_dir() -> PathBuf {
+    let hub = hf_hub::Cache::from_env();
+    hub.path()
+        .parent()
+        .unwrap_or(hub.path())
+        .join("parakeet-rs")
+        .join(HF_MULTILINGUAL_DIR)
+}
 
 /// Download any missing Nemotron model files from Hugging Face into
 /// `model_dir`. The variant is picked from the directory name: names
@@ -268,16 +482,28 @@ fn ensure_onnx_runtime() -> Result<(PathBuf, String)> {
 /// built with the `nvidia` feature, so a CPU-only build cannot ask for a provider it does
 /// not have.
 #[cfg(feature = "nvidia")]
-fn parakeet_execution_config(force_cpu: bool) -> Option<parakeet_rs::ExecutionConfig> {
-    (!force_cpu).then(|| parakeet_rs::ExecutionConfig {
-        execution_provider: parakeet_rs::ExecutionProvider::Cuda,
-        ..Default::default()
+fn parakeet_execution_config(
+    force_cpu: bool,
+    threads: Option<usize>,
+) -> Option<parakeet_rs::ExecutionConfig> {
+    (!force_cpu).then(|| {
+        let mut config = parakeet_rs::ExecutionConfig {
+            execution_provider: parakeet_rs::ExecutionProvider::Cuda,
+            ..Default::default()
+        };
+        if let Some(threads) = threads {
+            config = config.with_intra_threads(threads);
+        }
+        config
     })
 }
 
 #[cfg(not(feature = "nvidia"))]
-fn parakeet_execution_config(_force_cpu: bool) -> Option<parakeet_rs::ExecutionConfig> {
-    None
+fn parakeet_execution_config(
+    _force_cpu: bool,
+    threads: Option<usize>,
+) -> Option<parakeet_rs::ExecutionConfig> {
+    threads.map(|n| parakeet_rs::ExecutionConfig::default().with_intra_threads(n))
 }
 
 #[derive(Debug, Clone)]
@@ -289,14 +515,29 @@ pub struct ParakeetRsEngineConfig {
     /// Force CPU execution, mirroring the server's `--cpu` flag. GPU is the default only
     /// when this binary was built with the `nvidia` feature and its provider is available.
     pub cpu: bool,
+    /// ONNX Runtime intra-op threads for the shared encoder/decoder sessions;
+    /// 0 keeps parakeet-rs's default (4). Raises real-time capacity on
+    /// many-core hosts (trx-vfq5.9).
+    pub threads: usize,
 }
 
 pub struct ParakeetRsEngine {
     handle: Arc<NemotronHandle>,
+    /// Exact prompt codes the multilingual model accepts; empty for English-only.
+    languages: Arc<Vec<String>>,
     lang: Option<String>,
     #[allow(dead_code)]
     options: TranscriptionOptions,
     semaphore: Arc<Semaphore>,
+    /// Hard session bound behind `semaphore` (`--max-sessions`).
+    max_sessions: usize,
+    /// Serializes admission decisions so the active count stays exact under
+    /// concurrent connects.
+    admission_lock: std::sync::Mutex<()>,
+    /// Shared capacity tracker feeding throughput-aware admission.
+    tracker: Arc<CapacityTracker>,
+    /// Loaded ONNX bundle's directory name, advertised as the model label.
+    label: Option<String>,
 }
 
 impl ParakeetRsEngine {
@@ -319,9 +560,22 @@ impl ParakeetRsEngine {
         // operator has not forced CPU, otherwise the parakeet-rs default (CPU). The CUDA path
         // needs an ONNX Runtime built with the CUDA provider (Arch: onnxruntime-cuda) and a
         // usable CUDA device; a failure here is reported, never silently downgraded.
-        let exec = parakeet_execution_config(cfg.cpu);
-        if exec.is_some() {
-            eprintln!("[parakeet-rs] using CUDA execution provider");
+        let threads = (cfg.threads > 0).then_some(cfg.threads);
+        let exec = parakeet_execution_config(cfg.cpu, threads);
+        #[cfg(feature = "nvidia")]
+        let using_cuda = !cfg.cpu;
+        #[cfg(not(feature = "nvidia"))]
+        let using_cuda = false;
+        if using_cuda {
+            eprintln!(
+                "[parakeet-rs] using CUDA execution provider ({} intra-op threads)",
+                cfg.threads
+            );
+        } else if threads.is_some() {
+            eprintln!(
+                "[parakeet-rs] using {} intra-op threads for the shared ONNX sessions",
+                cfg.threads
+            );
         }
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             NemotronHandle::from_pretrained(&cfg.model_dir, exec)
@@ -356,13 +610,81 @@ impl ParakeetRsEngine {
                 None => "lang=auto/default".to_string(),
             }
         );
+        let languages = Arc::new(
+            handle
+                .available_languages()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        let tracker = Arc::new(CapacityTracker::new());
+        calibrate_capacity(&handle, &tracker);
+        let max_sessions = max_sessions.max(1);
         Ok(Self {
+            label: super::engine::model_label(&cfg.model_dir),
             handle: Arc::new(handle),
+            languages,
             lang: cfg.lang,
             options,
-            semaphore: Arc::new(Semaphore::new(max_sessions.max(1))),
+            semaphore: Arc::new(Semaphore::new(max_sessions)),
+            max_sessions,
+            admission_lock: std::sync::Mutex::new(()),
+            tracker,
         })
     }
+}
+
+/// Deterministic speech-band sweep chunk for capacity calibration. Decode
+/// cost is shape-driven on the encoder side, but a sweep keeps the LSTM
+/// decoder emitting tokens like real speech instead of the near-silent
+/// early-exit path, so the measurement matches dictation, not silence.
+fn sweep_chunk() -> Vec<f32> {
+    (0..CHUNK_SAMPLES_16K)
+        .map(|i| {
+            let t = i as f32 / NEMOTRON_SAMPLE_RATE as f32;
+            let freq = 220.0 + 1_600.0 * t / CHUNK_AUDIO_SECS as f32;
+            0.15 * (std::f32::consts::TAU * freq * t).sin()
+        })
+        .collect()
+}
+
+/// Measure the shared model's chunk service time before any session can
+/// over-admit: decode four synthetic chunks through a throwaway decoder
+/// state, discard the cold first decode (ORT arena warm-up), and seed the
+/// tracker with the median of the remaining three. Calibration samples
+/// bypass the EMA so a cold start cannot depress the capacity estimate. On
+/// failure admission falls back to `--max-sessions` alone, as before
+/// trx-vfq5.9. Bounded: four 560 ms chunks, typically well under two
+/// seconds.
+fn calibrate_capacity(handle: &NemotronHandle, tracker: &CapacityTracker) {
+    let mut model = Nemotron::from_shared(handle);
+    let chunk = sweep_chunk();
+    let mut samples = Vec::new();
+    for i in 0..4 {
+        let started = std::time::Instant::now();
+        let decoded = model.transcribe_chunk(&chunk);
+        let elapsed = started.elapsed();
+        if decoded.is_ok() && i > 0 {
+            samples.push(elapsed);
+        }
+    }
+    if samples.len() == 3 {
+        samples.sort();
+        tracker.seed_service(samples[1]);
+        if let Some(capacity) = tracker.real_time_capacity() {
+            eprintln!(
+                "[parakeet-rs] streaming capacity {:.2}x real time (median chunk {:.0} ms, \
+                 {:.0}% admission margin)",
+                capacity,
+                samples[1].as_secs_f64() * 1e3,
+                ADMISSION_MARGIN * 100.0
+            );
+            return;
+        }
+    }
+    eprintln!(
+        "[parakeet-rs] capacity calibration failed; admission falls back to --max-sessions only"
+    );
 }
 
 impl Engine for ParakeetRsEngine {
@@ -370,18 +692,37 @@ impl Engine for ParakeetRsEngine {
         EngineKind::ParakeetRs
     }
 
+    fn label(&self) -> Option<String> {
+        self.label.clone()
+    }
+
     fn allocate(&self, sink: SessionSink) -> Result<Option<Box<dyn EngineSession>>> {
-        let permit = match self.semaphore.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => return Ok(None),
+        // Admission (trx-vfq5.9): the hard session cap first, then the
+        // measured real-time capacity of the shared model, so excess
+        // connections are refused up front instead of degrading every
+        // already-served stream.
+        let permit = match admit_session(
+            &self.admission_lock,
+            &self.semaphore,
+            self.max_sessions,
+            self.tracker.real_time_capacity(),
+            ADMISSION_MARGIN,
+        ) {
+            Ok(permit) => permit,
+            Err(refusal) => {
+                eprintln!("[parakeet-rs] refusing session: {}", refusal.describe());
+                return Ok(None);
+            }
         };
 
         // Each session gets an independent decoder state over the shared model.
         let mut model = Nemotron::from_shared(&self.handle);
+        let mut initial = None;
         if let Some(lang) = self.lang.as_deref() {
             if matches!(model.mode(), NemotronMode::Multilingual) {
-                if let Err(err) = model.set_target_lang(lang) {
-                    eprintln!("[parakeet-rs] set_target_lang({lang}) failed: {err}");
+                match model.set_target_lang(lang) {
+                    Ok(()) => initial = Some(lang.to_owned()),
+                    Err(err) => eprintln!("[parakeet-rs] set_target_lang({lang}) failed: {err}"),
                 }
             }
         }
@@ -390,10 +731,20 @@ impl Engine for ParakeetRsEngine {
         // Audio and controls share one FIFO: separate select! channels cannot
         // establish an accepted-audio drain barrier.
         let (tx, rx) = bounded(64);
-        let handle = ParakeetRsSessionHandle { tx, multilingual };
+        let handle = ParakeetRsSessionHandle {
+            tx,
+            multilingual,
+            languages: self.languages.clone(),
+            initial,
+        };
+        let tracker = self.tracker.clone();
         std::thread::spawn(move || {
             let mut sink = sink;
-            if let Err(err) = run_parakeet_rs_session(model, rx, &mut sink, permit) {
+            let tracked = TrackedDecoder {
+                inner: model,
+                tracker: &tracker,
+            };
+            if let Err(err) = run_parakeet_rs_session(tracked, rx, &mut sink, permit) {
                 eprintln!("[parakeet-rs] session failed: {err:#}");
             }
             sink.close();
@@ -414,6 +765,9 @@ enum ParakeetRsCommand {
 struct ParakeetRsSessionHandle {
     tx: Sender<ParakeetRsCommand>,
     multilingual: bool,
+    languages: Arc<Vec<String>>,
+    /// Prompt applied when the session started, if it was accepted.
+    initial: Option<String>,
 }
 
 impl EngineSession for ParakeetRsSessionHandle {
@@ -426,6 +780,11 @@ impl EngineSession for ParakeetRsSessionHandle {
     }
 
     fn set_language(&self, lang: String) -> Result<()> {
+        // Reject unknown codes here so the client gets an error reply; the
+        // worker could otherwise only log a failed prompt switch.
+        if !self.languages.is_empty() && !self.languages.iter().any(|code| *code == lang) {
+            anyhow::bail!("parakeet-rs does not offer language {lang:?}");
+        }
         queue_command(&self.tx, ParakeetRsCommand::Language(lang))
     }
 
@@ -456,6 +815,18 @@ impl EngineSession for ParakeetRsSessionHandle {
     fn supports_language(&self) -> bool {
         self.multilingual
     }
+
+    fn languages(&self) -> Vec<String> {
+        if self.multilingual {
+            self.languages.as_ref().clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn initial_language(&self) -> Option<String> {
+        self.initial.clone()
+    }
 }
 
 /// Tests use the production FIFO, resampling, tail flush and message emission
@@ -484,7 +855,9 @@ fn run_parakeet_rs_session(
     sink: &mut SessionSink,
     _permit: OwnedSemaphorePermit,
 ) -> Result<()> {
-    let mut buffer_24k = Vec::new();
+    // Stateful: per-chunk resampling inserted delay silence and lost each
+    // chunk's tail (trx-vfq5.7).
+    let mut resampler = StreamResampler::new(SERVER_SAMPLE_RATE, NEMOTRON_SAMPLE_RATE);
     let mut buffer_16k = Vec::new();
     let mut total_input_secs = 0.0;
     let mut committed_words = Vec::new();
@@ -493,20 +866,23 @@ fn run_parakeet_rs_session(
     loop {
         // Disconnection is legacy shutdown, never an acknowledged drain.
         let command = rx.recv().unwrap_or(ParakeetRsCommand::Stop);
-        if let ParakeetRsCommand::Audio(chunk) = &command {
-            buffer_24k.extend_from_slice(chunk);
+        // The client left: drop queued audio and release the permit now
+        // instead of decoding a backlog nobody receives (trx-tf91.2).
+        if sink.is_cancelled() {
+            return Ok(());
         }
-        // Also resample a short (<1600 sample) tail at every boundary/terminal
-        // command. Previously that accepted tail was abandoned on shutdown.
-        let flush_input = !matches!(command, ParakeetRsCommand::Audio(_));
-        if !buffer_24k.is_empty() && (flush_input || buffer_24k.len() >= RESAMPLE_MIN_SAMPLES) {
-            let input = std::mem::take(&mut buffer_24k);
-            let samples = kaudio::resample(&input, SERVER_SAMPLE_RATE, NEMOTRON_SAMPLE_RATE)
-                .context("parakeet-rs resampling accepted audio")?;
-            total_input_secs += input.len() as f64 / SERVER_SAMPLE_RATE as f64;
-            buffer_16k.extend(samples);
+        if let ParakeetRsCommand::Audio(chunk) = &command {
+            resampler.push(chunk, &mut buffer_16k);
+            total_input_secs += chunk.len() as f64 / SERVER_SAMPLE_RATE as f64;
+        } else {
+            // Boundary and terminal commands also cover the newest ~1 ms of
+            // accepted audio, which otherwise waits for resampler lookahead.
+            resampler.flush(&mut buffer_16k);
         }
         while buffer_16k.len() >= CHUNK_SAMPLES_16K {
+            if sink.is_cancelled() {
+                return Ok(());
+            }
             let chunk: Vec<f32> = buffer_16k.drain(..CHUNK_SAMPLES_16K).collect();
             feed_chunk(
                 &mut model,
@@ -785,6 +1161,8 @@ mod tests {
                 Ok(Some(Box::new(ParakeetRsSessionHandle {
                     tx,
                     multilingual: true,
+                    languages: Arc::new(vec!["auto".into(), "de".into(), "en".into()]),
+                    initial: None,
                 })))
             }
         }
@@ -841,7 +1219,7 @@ mod tests {
         assert_eq!(messages[0]["engine"], "parakeet-rs");
         assert_eq!(
             messages[1]["features"],
-            serde_json::json!(["dictation-drain/1"])
+            serde_json::json!(["dictation-drain/1", "utterance-end/1"])
         );
         let final_idx = messages.iter().position(|m| m["type"] == "final").unwrap();
         assert_eq!(messages[final_idx]["text"], "first tail tail tail");
@@ -941,11 +1319,39 @@ mod tests {
     }
 
     #[test]
+    fn session_advertises_exact_languages_and_rejects_others_before_queueing() {
+        let (tx, rx) = bounded(4);
+        let handle = ParakeetRsSessionHandle {
+            tx,
+            multilingual: true,
+            languages: Arc::new(vec!["auto".into(), "de-DE".into()]),
+            initial: Some("auto".into()),
+        };
+        assert_eq!(handle.languages(), vec!["auto", "de-DE"]);
+        assert!(handle.set_language("sv-SE".into()).is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "rejected code must not reach the worker"
+        );
+        handle.set_language("de-DE".into()).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), ParakeetRsCommand::Language(l) if l == "de-DE"));
+        let english = ParakeetRsSessionHandle {
+            tx: bounded(1).0,
+            multilingual: false,
+            languages: Arc::new(vec![]),
+            initial: None,
+        };
+        assert!(english.languages().is_empty() && !english.supports_language());
+    }
+
+    #[test]
     fn session_handle_queues_audio_boundary_language_and_drain_in_order() {
         let (tx, rx) = bounded(4);
         let handle = ParakeetRsSessionHandle {
             tx,
             multilingual: true,
+            languages: Arc::new(vec!["auto".into(), "de".into()]),
+            initial: None,
         };
         assert!(handle.supports_ordered_drain());
         assert!(handle.request_drain(0).is_err());
@@ -971,6 +1377,8 @@ mod tests {
         let handle = ParakeetRsSessionHandle {
             tx,
             multilingual: true,
+            languages: Arc::new(vec!["auto".into(), "de".into()]),
+            initial: None,
         };
         handle.send_audio(vec![0.1]).unwrap();
         assert!(handle.request_drain(42).is_err());
@@ -978,6 +1386,104 @@ mod tests {
         drop(handle);
         assert!(matches!(rx.recv().unwrap(), ParakeetRsCommand::Audio(_)));
         assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn capacity_tracker_measures_clean_samples_only() {
+        let tracker = CapacityTracker::new();
+        assert_eq!(tracker.real_time_capacity(), None);
+
+        // One clean 140 ms chunk: capacity = 0.56 s / 0.14 s = 4.0x.
+        assert!(tracker.begin_decode());
+        tracker.end_decode(true, std::time::Duration::from_millis(140));
+        let capacity = tracker.real_time_capacity().unwrap();
+        assert!((capacity - 4.0).abs() < 1e-6, "{capacity}");
+
+        // A contended call never feeds the EMA: its holder either started
+        // behind another session (no clean start) or, when it started clean,
+        // ending means someone was queued behind it.
+        assert!(tracker.begin_decode());
+        assert!(!tracker.begin_decode());
+        tracker.end_decode(true, std::time::Duration::from_millis(900));
+        tracker.end_decode(false, std::time::Duration::from_millis(900));
+        assert!((tracker.real_time_capacity().unwrap() - 4.0).abs() < 1e-6);
+
+        // A sample that ends with another session queued behind it is
+        // ignored even when it started clean (covered above). The next
+        // clean sample moves the EMA: 140*0.75 + 60*0.25 = 120 ms.
+        assert!(tracker.begin_decode());
+        tracker.end_decode(true, std::time::Duration::from_millis(60));
+        let capacity = tracker.real_time_capacity().unwrap();
+        assert!((capacity - 0.56 / 0.120).abs() < 1e-6, "{capacity}");
+    }
+
+    #[test]
+    fn calibration_seed_keeps_live_estimate() {
+        let tracker = CapacityTracker::new();
+        tracker.seed_service(std::time::Duration::from_millis(100));
+        assert!((tracker.real_time_capacity().unwrap() - 5.6).abs() < 1e-6);
+        tracker.seed_service(std::time::Duration::from_millis(500));
+        assert!((tracker.real_time_capacity().unwrap() - 5.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn admission_decision_refuses_past_measured_capacity() {
+        // Unmeasured capacity admits up to the hard cap.
+        assert_eq!(admission_decision(7, None, ADMISSION_MARGIN), Ok(()));
+        // Capacity 5.0 at the 85% margin serves 4 streams, refuses the 5th.
+        assert_eq!(admission_decision(4, Some(5.0), ADMISSION_MARGIN), Ok(()));
+        assert_eq!(
+            admission_decision(5, Some(5.0), ADMISSION_MARGIN),
+            Err(Refusal::StreamingCapacity {
+                active: 5,
+                capacity_rt: 5.0
+            })
+        );
+        assert_eq!(admission_decision(1, Some(1.2), ADMISSION_MARGIN), Ok(()));
+        assert_eq!(
+            admission_decision(2, Some(1.2), ADMISSION_MARGIN),
+            Err(Refusal::StreamingCapacity {
+                active: 2,
+                capacity_rt: 1.2
+            })
+        );
+        assert!(Refusal::HardCap.describe().contains("--max-sessions"));
+        let refused = Refusal::StreamingCapacity {
+            active: 5,
+            capacity_rt: 5.0,
+        }
+        .describe();
+        assert!(refused.contains("5.00x real time") && refused.contains("5 streams"));
+    }
+
+    #[test]
+    fn admit_session_counts_active_sessions_and_releases_refusals() {
+        let lock = std::sync::Mutex::new(());
+        let semaphore = Arc::new(Semaphore::new(4));
+        // First session: active 1, capacity 1.2 admits it.
+        let permit = admit_session(&lock, &semaphore, 4, Some(1.2), ADMISSION_MARGIN).unwrap();
+        assert_eq!(semaphore.available_permits(), 3);
+        drop(permit);
+        assert_eq!(semaphore.available_permits(), 4);
+        // Second concurrent session would be refused and must not hold a
+        // permit; the first session keeps its own.
+        let permit = admit_session(&lock, &semaphore, 4, Some(1.2), ADMISSION_MARGIN).unwrap();
+        assert!(admit_session(&lock, &semaphore, 4, Some(1.2), ADMISSION_MARGIN).is_err());
+        assert_eq!(semaphore.available_permits(), 3);
+        // Exhausting the hard cap reports HardCap.
+        let extras: Vec<_> = (0..3)
+            .map(|_| admit_session(&lock, &semaphore, 4, None, ADMISSION_MARGIN).unwrap())
+            .collect();
+        assert!(
+            matches!(
+                admit_session(&lock, &semaphore, 4, None, ADMISSION_MARGIN),
+                Err(Refusal::HardCap)
+            ),
+            "exhausted semaphore must refuse with HardCap"
+        );
+        drop(permit);
+        drop(extras);
+        assert_eq!(semaphore.available_permits(), 4);
     }
 
     #[test]
@@ -1058,5 +1564,392 @@ mod tests {
         let ws: Vec<String> = words.into_iter().map(|w| w.word).collect();
         assert_eq!(ws, vec!["split", "weirdly", "fast", "again."]);
         assert!(pending.is_empty());
+    }
+
+    /// Production FIFO + worker with a deterministic decoder that names the
+    /// stream it hears (median sample) and costs `cost` per 560 ms chunk.
+    struct StreamIdDecoder {
+        cost: std::time::Duration,
+        decoded: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StreamingDecoder for StreamIdDecoder {
+        fn transcribe_chunk(&mut self, chunk: &[f32]) -> Result<String> {
+            std::thread::sleep(self.cost);
+            self.decoded
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut sorted = chunk.to_vec();
+            sorted.sort_by(f32::total_cmp);
+            let median = sorted[sorted.len() / 2];
+            Ok(if median.abs() < 0.05 {
+                String::new()
+            } else {
+                format!(" s{}", (median * 10.0).round() as i32 - 1)
+            })
+        }
+        fn set_target_lang(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+
+    /// Production FIFO + worker with a deterministic decoder that names the
+    /// stream it hears (median sample) and costs `cost` per 560 ms chunk.
+    /// Admission runs through the same [`admit_session`] path as the real
+    /// engine; seed `tracker` to give it a measured capacity.
+    struct StreamIdEngine {
+        semaphore: Arc<Semaphore>,
+        max_sessions: usize,
+        cost: std::time::Duration,
+        decoded: Arc<std::sync::atomic::AtomicUsize>,
+        admission_lock: std::sync::Mutex<()>,
+        tracker: Arc<CapacityTracker>,
+    }
+
+    impl StreamIdEngine {
+        /// Engine with an empty tracker: unmeasured capacity, admission
+        /// reduces to the hard session cap (the pre-vfq5.9 behavior).
+        fn new(
+            max_sessions: usize,
+            cost: std::time::Duration,
+        ) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+            let decoded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let engine = Self {
+                semaphore: Arc::new(Semaphore::new(max_sessions)),
+                max_sessions,
+                cost,
+                decoded: decoded.clone(),
+                admission_lock: std::sync::Mutex::new(()),
+                tracker: Arc::new(CapacityTracker::new()),
+            };
+            (engine, decoded)
+        }
+    }
+
+    impl Engine for StreamIdEngine {
+        fn kind(&self) -> EngineKind {
+            EngineKind::ParakeetRs
+        }
+        // Mirrors ParakeetRsEngine::allocate without ONNX.
+        fn allocate(&self, sink: SessionSink) -> Result<Option<Box<dyn EngineSession>>> {
+            let permit = match admit_session(
+                &self.admission_lock,
+                &self.semaphore,
+                self.max_sessions,
+                self.tracker.real_time_capacity(),
+                ADMISSION_MARGIN,
+            ) {
+                Ok(permit) => permit,
+                Err(_) => return Ok(None),
+            };
+            let (tx, rx) = bounded(64);
+            let decoder = StreamIdDecoder {
+                cost: self.cost,
+                decoded: self.decoded.clone(),
+            };
+            std::thread::spawn(move || {
+                let mut sink = sink;
+                if let Err(err) = run_parakeet_rs_session(decoder, rx, &mut sink, permit) {
+                    eprintln!("[parakeet-rs test] session failed: {err:#}");
+                }
+                sink.close();
+            });
+            Ok(Some(Box::new(ParakeetRsSessionHandle {
+                tx,
+                multilingual: false,
+                languages: Arc::new(vec![]),
+                initial: None,
+            })))
+        }
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Many-connection server on a free loopback port, like `server::run`.
+    async fn serve(engine: StreamIdEngine) -> std::net::SocketAddr {
+        let mut manager = super::super::engine::EngineManager::new();
+        manager.register(Arc::new(engine));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                let manager = manager.clone();
+                tokio::spawn(super::super::run_connection(
+                    stream,
+                    manager,
+                    None,
+                    None,
+                    EngineKind::ParakeetRs,
+                    TranscriptionOptions {
+                        boundary_vad: false,
+                        ..Default::default()
+                    },
+                    std::time::Duration::from_secs(10),
+                ));
+            }
+        });
+        addr
+    }
+
+    async fn next_json(client: &mut Client) -> serde_json::Value {
+        use futures::StreamExt;
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(10), client.next())
+                .await
+                .expect("server reply")
+                .expect("open")
+                .expect("frame");
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+
+    /// Connect and wait until a session is allocated (or report the error).
+    async fn open(addr: std::net::SocketAddr) -> (Client, serde_json::Value) {
+        use futures::SinkExt;
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        client
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                r#"{"type":"getstatus"}"#,
+            ))
+            .await
+            .unwrap();
+        let first = next_json(&mut client).await;
+        (client, first)
+    }
+
+    async fn send_stream_audio(client: &mut Client, id: usize, seconds: f64) {
+        use futures::SinkExt;
+        let value = (id as f32 + 1.0) / 10.0;
+        let frames = (seconds / 0.08).round() as usize;
+        for _ in 0..frames {
+            let pcm: Vec<u8> = std::iter::repeat_n(value, 1920)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            client
+                .send(tokio_tungstenite::tungstenite::Message::binary(pcm))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// One dictation-shaped utterance: stream, drain, return the drain's Final.
+    async fn utterance(addr: std::net::SocketAddr, id: usize) -> Result<String, String> {
+        use futures::SinkExt;
+        let (mut client, first) = open(addr).await;
+        if first["type"] != "enginechanged" {
+            return Err(first.to_string());
+        }
+        send_stream_audio(&mut client, id, 2.0).await;
+        client
+            .send(tokio_tungstenite::tungstenite::Message::text(format!(
+                r#"{{"type":"drain","request_id":{}}}"#,
+                id + 1
+            )))
+            .await
+            .unwrap();
+        let mut final_text = None;
+        loop {
+            let message = next_json(&mut client).await;
+            match message["type"].as_str() {
+                Some("final") => final_text = message["text"].as_str().map(str::to_owned),
+                Some("drained") => {
+                    assert_eq!(message["request_id"], id as u64 + 1);
+                    return final_text.ok_or_else(|| "drained without final".into());
+                }
+                Some("error") => return Err(message.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    async fn wait_free(semaphore: &Semaphore, permits: usize, bound: std::time::Duration) {
+        let started = std::time::Instant::now();
+        while semaphore.available_permits() < permits {
+            assert!(
+                started.elapsed() < bound,
+                "{} of {permits} permits free after {bound:?}",
+                semaphore.available_permits()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// trx-vfq5.2 / trx-tf91.2: 4 and 8 concurrent streams on the production
+    /// parakeet-rs FIFO and worker each get exactly their own transcript, a
+    /// ninth is refused while all permits are held, and after mid-stream
+    /// disconnects with a decoding backlog every permit is free within 1 s and
+    /// new connections are served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_streams_isolated_and_disconnects_release_permits() {
+        for streams in [4usize, 8] {
+            let (engine, _decoded) =
+                StreamIdEngine::new(streams, std::time::Duration::from_millis(20));
+            let semaphore = engine.semaphore.clone();
+            let addr = serve(engine).await;
+
+            let results =
+                futures::future::join_all((0..streams).map(|id| utterance(addr, id))).await;
+            for (id, result) in results.into_iter().enumerate() {
+                let text = result.unwrap_or_else(|err| panic!("stream {id}: {err}"));
+                let words: Vec<&str> = text.split_whitespace().collect();
+                assert!(!words.is_empty(), "stream {id}: empty final");
+                let own = format!("s{id}");
+                assert!(words.iter().all(|w| *w == own), "stream {id}: {text}");
+            }
+            wait_free(&semaphore, streams, std::time::Duration::from_secs(1)).await;
+
+            // Hold every session with a large undecoded backlog.
+            let (slow_engine, slow_decoded) =
+                StreamIdEngine::new(streams, std::time::Duration::from_millis(200));
+            let slow = slow_engine.semaphore.clone();
+            let slow_addr = serve(slow_engine).await;
+            let mut held = Vec::new();
+            for id in 0..streams {
+                let (mut client, first) = open(slow_addr).await;
+                assert_eq!(first["type"], "enginechanged");
+                // ~4 s backlog: within the 64-command queue, ~20 s to decode.
+                send_stream_audio(&mut client, id, 4.0).await;
+                held.push(client);
+            }
+            let (_busy, refused) = open(slow_addr).await;
+            assert_eq!(refused["type"], "error", "{refused}");
+            assert!(refused["message"].as_str().unwrap().contains("server busy"));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(held);
+            let left = std::time::Instant::now();
+            wait_free(&slow, streams, std::time::Duration::from_secs(1)).await;
+            let released = left.elapsed();
+            let after = slow_decoded.load(std::sync::atomic::Ordering::SeqCst);
+            // ~7 chunks per stream were queued; at most one in-flight chunk
+            // per stream may finish after the disconnect.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(
+                slow_decoded.load(std::sync::atomic::Ordering::SeqCst) <= after + streams,
+                "decoding continued after disconnect"
+            );
+            eprintln!("{streams} streams: permits free {released:?} after disconnect");
+            let (_client, first) = open(slow_addr).await;
+            assert_eq!(first["type"], "enginechanged", "{first}");
+        }
+    }
+
+    /// trx-vfq5.9: with a measured capacity below the stream count, excess
+    /// connections get the setup "server busy" refusal while the admitted
+    /// session keeps serving; when it drains, the freed capacity admits the
+    /// next connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_capacity_refusal_reaches_the_client() {
+        // Seeded service time 300 ms -> capacity 0.56/0.30 = 1.87x; at the
+        // 85% margin that serves exactly one 1.0x stream.
+        let (engine, _decoded) = StreamIdEngine::new(8, std::time::Duration::from_millis(1));
+        engine
+            .tracker
+            .seed_service(std::time::Duration::from_millis(300));
+        let semaphore = engine.semaphore.clone();
+        let addr = serve(engine).await;
+
+        let (mut client_a, first) = open(addr).await;
+        assert_eq!(first["type"], "enginechanged");
+        for expected_refusal in 0..2 {
+            let (_busy, refused) = open(addr).await;
+            assert_eq!(
+                refused["type"], "error",
+                "refusal {expected_refusal}: {refused}"
+            );
+            assert!(
+                refused["message"].as_str().unwrap().contains("server busy"),
+                "{refused}"
+            );
+        }
+        // Refusals hold no permit: the admitted session is still alone.
+        assert_eq!(semaphore.available_permits(), 7);
+
+        // The admitted session keeps serving on its existing connection;
+        // after its drain the next connection is admitted again.
+        use futures::SinkExt;
+        send_stream_audio(&mut client_a, 0, 2.0).await;
+        client_a
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                r#"{"type":"drain","request_id":1}"#,
+            ))
+            .await
+            .unwrap();
+        let mut final_text = None;
+        loop {
+            let message = next_json(&mut client_a).await;
+            match message["type"].as_str() {
+                Some("final") => final_text = message["text"].as_str().map(str::to_owned),
+                Some("drained") => {
+                    assert_eq!(message["request_id"], 1);
+                    break;
+                }
+                Some("error") => panic!("admitted session failed: {message}"),
+                _ => {}
+            }
+        }
+        let text = final_text.expect("drained with final");
+        assert!(text.contains("s0"), "{text}");
+        wait_free(&semaphore, 8, std::time::Duration::from_secs(1)).await;
+        let (_client_d, first) = open(addr).await;
+        assert_eq!(first["type"], "enginechanged", "{first}");
+        drop(client_a);
+    }
+
+    /// A client that outruns the decoder past the bounded queue gets an
+    /// explicit overload error, never a Final or ACK, and the permit is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_overload_cancels_with_error_and_releases_permit() {
+        use futures::{SinkExt, StreamExt};
+        // Slower than the queue's 1 s admission timeout can absorb.
+        let (engine, _decoded) = StreamIdEngine::new(1, std::time::Duration::from_millis(1500));
+        let semaphore = engine.semaphore.clone();
+        let addr = serve(engine).await;
+        let (mut client, first) = open(addr).await;
+        assert_eq!(first["type"], "enginechanged");
+        let pcm: Vec<u8> = std::iter::repeat_n(0.3f32, 1920)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut types = Vec::new();
+        let started = std::time::Instant::now();
+        // 160 frames (12.8 s) cannot fit the 64-command queue.
+        for _ in 0..160 {
+            if client
+                .send(tokio_tungstenite::tungstenite::Message::binary(pcm.clone()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = client
+            .send(tokio_tungstenite::tungstenite::Message::text(
+                r#"{"type":"drain","request_id":1}"#,
+            ))
+            .await;
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), client.next()).await
+        {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                types.push(json["type"].as_str().unwrap_or_default().to_owned());
+                if json["type"] == "error" {
+                    assert!(json["message"].as_str().unwrap().contains("overloaded"));
+                }
+            }
+        }
+        assert!(types.contains(&"error".to_string()), "{types:?}");
+        assert!(
+            !types.iter().any(|t| t == "final" || t == "drained"),
+            "{types:?}"
+        );
+        // At most the in-flight chunk finishes after the refusal.
+        wait_free(&semaphore, 1, std::time::Duration::from_secs(2)).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }

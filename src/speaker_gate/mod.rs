@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use voqx_core::recognition::{Recognition, RecognitionStatus};
 
 pub mod voqx;
+#[cfg(feature = "speaker-fastdiar")]
+pub mod fastdiar;
 
 /// Mono PCM at the eaRS ASR ingress sample rate.
 pub const SAMPLE_RATE: usize = 24_000;
@@ -198,29 +200,6 @@ impl AsrInput {
             input: self.clone(),
             revision,
             text: transcriber(&self.pcm)?,
-        })
-    }
-
-    /// Concrete existing eaRS Kyutai completed-audio adapter. No model is loaded
-    /// here; the caller supplies its exclusively owned, unbatched prepared model.
-    /// Reset around each input so earlier captures/priming cannot leak into this
-    /// final. Never use a shared server/batched model. No microphone/IO.
-    pub fn transcribe_kyutai(
-        &self,
-        revision: u64,
-        model: &mut crate::Model,
-        normalize: impl FnOnce(&str) -> String,
-    ) -> anyhow::Result<FinalTranscript> {
-        self.transcribe(revision, |pcm| {
-            if model.state.batch_size() != 1 {
-                anyhow::bail!("speaker-bound ASR requires an exclusively owned unbatched model");
-            }
-            model.reset_stream_state()?;
-            let result = model.transcribe_pcm(pcm.to_vec());
-            let reset = model.reset_stream_state();
-            let result = result?;
-            reset?;
-            Ok(normalize(&result.text))
         })
     }
 }

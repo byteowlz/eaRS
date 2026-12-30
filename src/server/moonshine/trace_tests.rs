@@ -96,7 +96,8 @@ fn moonshine_revision_trace() {
     .unwrap();
     let options = TranscriberOptions::new().with_ort_providers("cpu");
     let load_started = Instant::now();
-    let model = Transcriber::from_files(&dir, ModelArch::TinyStreaming, Some(&options)).unwrap();
+    let model =
+        Transcriber::from_files(&dir, model::architecture(&dir).unwrap(), Some(&options)).unwrap();
     writeln!(
         out,
         "{}",

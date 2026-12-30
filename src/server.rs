@@ -14,8 +14,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-use crate::config::{AppConfig, ensure_ref_audio};
-use crate::{Model, TranscriptionOptions, TranscriptionSink, WebSocketMessage};
+use crate::config::AppConfig;
+use crate::{TranscriptionOptions, TranscriptionSink, WebSocketMessage};
 use engine::{EngineManager, EngineSession, send_engine_changed};
 #[cfg(feature = "parakeet-rs")]
 use parakeet_rs::ParakeetRsEngine;
@@ -29,19 +29,39 @@ pub mod listener;
 #[cfg(feature = "moonshine")]
 mod moonshine;
 
-#[cfg(feature = "parakeet-ultra")]
-mod parakeet_ultra;
+#[cfg(all(unix, feature = "cohere-redux"))]
+mod cohere_redux;
+#[cfg(all(unix, feature = "earlybird"))]
+mod earlybird;
+#[cfg(all(unix, any(feature = "cohere-redux", feature = "earlybird")))]
+mod local_worker;
+#[cfg(feature = "parakeet-tdt")]
+mod onnx_runtime;
 #[cfg(feature = "parakeet-rs")]
 mod parakeet_rs;
-mod parallel;
+#[cfg(feature = "parakeet-tdt")]
+mod parakeet_tdt;
+#[cfg(feature = "parakeet-ultra")]
+mod parakeet_ultra;
+#[cfg(any(
+    feature = "parakeet-rs",
+    feature = "parakeet-tdt",
+    feature = "transcribe-cpp",
+    all(unix, any(feature = "cohere-redux", feature = "earlybird"))
+))]
+mod resample;
 #[cfg(feature = "transcribe-cpp")]
 pub mod transcribe_cpp;
 mod vad;
-pub use engine::EngineKind;
+#[cfg(feature = "voxtral")]
+mod voxtral;
+pub use engine::{ENGINE_NAMES, EngineKind};
 #[cfg(feature = "moonshine")]
 pub use moonshine::MoonshineEngineConfig;
 #[cfg(feature = "parakeet-rs")]
 pub use parakeet_rs::ParakeetRsEngineConfig;
+#[cfg(feature = "parakeet-tdt")]
+pub use parakeet_tdt::{ParakeetTdtEngineConfig, parakeet_tdt_options};
 #[cfg(feature = "transcribe-cpp")]
 pub use transcribe_cpp::TranscribeCppEngineConfig;
 
@@ -253,21 +273,27 @@ fn unix_ms() -> u128 {
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub bind_addr: String,
-    pub hf_repo: String,
     pub cpu: bool,
     pub transcription: TranscriptionOptions,
     pub max_parallel_sessions: usize,
     pub enable_listener_mode: bool,
     pub listener_tokens: Vec<String>,
     pub default_engine: EngineKind,
-    /// Load Kyutai even when it is not the default engine.
-    pub with_kyutai: bool,
     #[cfg(feature = "moonshine")]
     pub moonshine_model_dir: Option<PathBuf>,
+    #[cfg(feature = "moonshine")]
+    pub moonshine_adaptive_gain: bool,
     #[cfg(feature = "parakeet-rs")]
     pub parakeet_rs_model_dir: Option<PathBuf>,
     #[cfg(feature = "parakeet-rs")]
     pub parakeet_rs_lang: Option<String>,
+    /// ONNX Runtime intra-op threads for the shared parakeet-rs sessions;
+    /// 0 keeps the engine default (4). See trx-vfq5.9.
+    #[cfg(feature = "parakeet-rs")]
+    pub parakeet_rs_threads: usize,
+    /// Loaded when it is the default engine or a model directory is set.
+    #[cfg(feature = "parakeet-tdt")]
+    pub parakeet_tdt: ParakeetTdtEngineConfig,
     #[cfg(feature = "transcribe-cpp")]
     pub transcribe_cpp_model: Option<PathBuf>,
     #[cfg(feature = "transcribe-cpp")]
@@ -277,48 +303,38 @@ pub struct ServerOptions {
 pub async fn run(options: ServerOptions) -> Result<()> {
     let _pid_guard = create_pid_guard()?;
     let config = AppConfig::load()?;
-    ensure_ref_audio(&config).await?;
+    // Management has its own opt-in HTTPS identity and authority. Start it before
+    // model loading so pairing/status does not require a microphone or warm model.
+    let management_config = config.server.management.clone().from_env()?;
+    let mut management =
+        crate::management::start(&management_config, &crate::management::state_dir()).await?;
 
     let batch_size = options.max_parallel_sessions.max(1);
+    #[allow(unused_mut)] // engine-less client builds register nothing
     let mut engine_manager = EngineManager::new();
-
-    // Kyutai is ~2 GB to download and several GB resident. Load it only when
-    // it is the default engine or explicitly requested, so a parakeet-rs-only
-    // deployment neither downloads nor holds it (trx-zef0).
-    if options.default_engine == EngineKind::Kyutai || options.with_kyutai {
-        let model_dir = if config.storage.model_dir == "default" {
-            None
-        } else {
-            Some(config.model_dir_path())
-        };
-        let model = Model::load_from_hf_with_batch(
-            &options.hf_repo,
-            options.cpu,
-            options.transcription.clone(),
-            model_dir.as_deref(),
-            batch_size,
-        )
-        .await?;
-        let prime_languages = config.model.prime_languages.clone();
-        let kyutai_engine = parallel::spawn_parallel_engine(model, prime_languages);
-        engine_manager.register(Arc::new(kyutai_engine));
-    }
 
     #[cfg(feature = "moonshine")]
     if options.default_engine == EngineKind::Moonshine || options.moonshine_model_dir.is_some() {
         let engine = moonshine::MoonshineEngine::load(MoonshineEngineConfig {
             model_dir: options.moonshine_model_dir.clone(),
+            adaptive_gain: options.moonshine_adaptive_gain,
         })?;
         engine_manager.register(Arc::new(engine));
     }
 
     #[cfg(feature = "parakeet-rs")]
     {
-        if let Some(model_dir) = options.parakeet_rs_model_dir.clone() {
+        // As the default engine it works without configuration: the public
+        // multilingual model is cached on first start.
+        let model_dir = options.parakeet_rs_model_dir.clone().or_else(|| {
+            (options.default_engine == EngineKind::ParakeetRs).then(parakeet_rs::default_model_dir)
+        });
+        if let Some(model_dir) = model_dir {
             let cfg = ParakeetRsEngineConfig {
                 model_dir,
                 lang: options.parakeet_rs_lang.clone(),
                 cpu: options.cpu,
+                threads: options.parakeet_rs_threads,
             };
             match ParakeetRsEngine::load(cfg, options.transcription.clone(), batch_size) {
                 Ok(engine) => engine_manager.register(Arc::new(engine)),
@@ -330,6 +346,22 @@ pub async fn run(options: ServerOptions) -> Result<()> {
             eprintln!(
                 "[ears-server] parakeet-rs needs a model: pass --parakeet-rs-model <dir> or set [parakeet_rs].model_dir"
             );
+        }
+    }
+
+    // As the default engine, the pinned public export is cached on first start.
+    #[cfg(feature = "parakeet-tdt")]
+    if options.default_engine == EngineKind::ParakeetTdt || options.parakeet_tdt.model_dir.is_some()
+    {
+        let cfg = ParakeetTdtEngineConfig {
+            cpu: options.cpu,
+            ..options.parakeet_tdt.clone()
+        };
+        match parakeet_tdt::ParakeetTdtEngine::load(cfg, batch_size) {
+            Ok(engine) => engine_manager.register(Arc::new(engine)),
+            Err(err) => {
+                eprintln!("[ears-server] failed to initialize parakeet-tdt engine: {err:#}")
+            }
         }
     }
 
@@ -345,6 +377,48 @@ pub async fn run(options: ServerOptions) -> Result<()> {
         }) {
             Ok(engine) => engine_manager.register(Arc::new(engine)),
             Err(err) => eprintln!("[ears-server] failed to initialize parakeet-ultra: {err:#}"),
+        }
+    }
+
+    #[cfg(all(unix, feature = "cohere-redux"))]
+    if options.default_engine == EngineKind::CohereRedux || !config.cohere_redux.command.is_empty()
+    {
+        match cohere_redux::ReduxEngine::load(&config.cohere_redux.command) {
+            Ok(engine) => engine_manager.register(Arc::new(engine)),
+            Err(err) if options.default_engine == EngineKind::CohereRedux => return Err(err),
+            Err(err) => eprintln!("[ears-server] failed to initialize cohere-redux: {err:#}"),
+        }
+    }
+
+    // A server has to select this engine explicitly. Environment variables
+    // alone must never start a Python worker or replace the default.
+    #[cfg(all(unix, feature = "earlybird"))]
+    if options.default_engine == EngineKind::Earlybird {
+        engine_manager.register(Arc::new(earlybird::EarlybirdEngine::load()?));
+    }
+
+    // Voxtral Realtime runs in the ears-voxtral sidecar (spawned or reached
+    // at a configured endpoint); never a silent download (docs/voxtral.md).
+    #[cfg(feature = "voxtral")]
+    if options.default_engine == EngineKind::Voxtral
+        || !config.voxtral.command.is_empty()
+        || config.voxtral.endpoint.is_some()
+    {
+        let vx = config.voxtral.clone();
+        let cfg = voxtral::VoxtralEngineConfig {
+            endpoint: vx.endpoint,
+            command: vx.command,
+            args: vx.args,
+            token: vx
+                .token_env
+                .as_deref()
+                .and_then(|name| std::env::var(name).ok()),
+            startup_timeout: Duration::from_secs(vx.startup_timeout_s),
+            finish_timeout: Duration::from_secs_f64(vx.finish_timeout_s),
+        };
+        match voxtral::VoxtralEngine::load(cfg, batch_size) {
+            Ok(engine) => engine_manager.register(Arc::new(engine)),
+            Err(err) => eprintln!("[ears-server] failed to initialize voxtral: {err:#}"),
         }
     }
 
@@ -413,9 +487,22 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     }
 
     let transcription_opts = options.transcription.clone();
+    if let Some(control) = &management {
+        control.update_backend(crate::management::BackendStatus {
+            loaded_engines: engine_manager
+                .available()
+                .iter()
+                .map(|engine| engine.as_str().to_owned())
+                .collect(),
+            default_engine: Some(default_engine.as_str().to_owned()),
+        })?;
+    }
 
     loop {
-        let (stream, addr) = listener.accept().await?;
+        let (stream, addr) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            result = crate::management::wait(&mut management) => { result?; return Ok(()); },
+        };
         eprintln!("[ears-server] new connection from {}", addr);
         let engine_clone = engine_manager.clone();
         let registry_clone = stream_registry.clone();
@@ -505,7 +592,7 @@ async fn run_connection(
     };
 
     let mut current_engine = default_engine;
-    let session = allocate_session(&engine_manager, current_engine, sink.clone(), &msg_tx)?;
+    let session = allocate_session(&engine_manager, current_engine, &sink, &msg_tx, true);
     if session.is_none() {
         if let Some(ref reg) = registry {
             reg.unregister_stream(session_id);
@@ -517,9 +604,6 @@ async fn run_connection(
         let _ = tokio::time::timeout(finish_timeout, ws_writer.close()).await;
         return Ok(());
     }
-    let mut sink_for_status = sink.clone();
-    send_engine_changed(&mut sink_for_status, current_engine);
-    send_capabilities(&mut sink_for_status, session.as_deref());
     eprintln!(
         "[ears-server] session {} allocated with engine {:?}",
         session_id, current_engine
@@ -540,99 +624,135 @@ async fn run_connection(
     let mut session_opt = session;
     let transcription_options = transcription.clone();
 
-    let mut reader = tokio::spawn(async move {
-        let mut ws_debug = WsDebugLog::from_env(session_id);
-        let mut codec = SessionCodec::Pcm;
-        // Single engine-agnostic speech-boundary detector for this connection.
-        let mut boundary_vad = vad::BoundaryVad::new(
-            transcription_options.boundary_vad,
-            24_000,
-            transcription_options.boundary_vad_hangover_ms,
-        );
-        if let Some(msg) = first_msg {
-            let msg_debug = WsMessageDebug::from_message(&msg);
-            let result = handle_client_message(
-                msg,
-                &mut session_opt,
-                &mut sink_for_reader,
-                &engine_for_reader,
-                &msg_tx,
-                &mut current_engine,
-                &transcription_options,
-                &mut codec,
-                &mut boundary_vad,
+    // Fired (or dropped) when the reader stops taking commands; from then on
+    // only finalization and its deadline remain.
+    let (finalizing_tx, mut finalizing_rx) = tokio::sync::oneshot::channel::<()>();
+    let reader = tokio::spawn(async move {
+        let finalizing = async {
+            let mut ws_debug = WsDebugLog::from_env(session_id);
+            let mut codec = SessionCodec::Pcm;
+            // Re-applied to the new session after an engine switch or restart.
+            let mut requested_language: Option<String> = None;
+            // Single engine-agnostic speech-boundary detector for this connection.
+            let mut boundary_vad = vad::BoundaryVad::new(
+                transcription_options.boundary_vad,
+                24_000,
+                transcription_options.boundary_vad_hangover_ms,
             );
-            if let Some(debug) = ws_debug.as_mut() {
-                debug.observe(current_engine, &msg_debug, result.is_ok());
-            }
-            match result {
-                Ok(ClientAction::Continue) => {}
-                Ok(ClientAction::Draining) => return,
-                Err(err) => {
-                    eprintln!("[ears-server] failed to process initial message: {err}");
-                    if let Some(sess) = session_opt.take() {
-                        sess.request_stop();
+            if let Some(msg) = first_msg {
+                let msg_debug = WsMessageDebug::from_message(&msg);
+                let result = handle_client_message(
+                    msg,
+                    &mut session_opt,
+                    &mut sink_for_reader,
+                    &engine_for_reader,
+                    &msg_tx,
+                    &mut current_engine,
+                    &transcription_options,
+                    &mut codec,
+                    &mut boundary_vad,
+                    &mut requested_language,
+                );
+                if let Some(debug) = ws_debug.as_mut() {
+                    debug.observe(current_engine, &msg_debug, result.is_ok());
+                }
+                match result {
+                    Ok(ClientAction::Continue) => {}
+                    Ok(ClientAction::Draining) => return true,
+                    Ok(ClientAction::Disconnected | ClientAction::Overloaded) => {
+                        sink_for_reader.cancel_all();
+                        return false;
                     }
-                    return;
+                    Err(err) => {
+                        eprintln!("[ears-server] failed to process initial message: {err}");
+                        if let Some(sess) = session_opt.take() {
+                            sess.request_stop();
+                        }
+                        return true;
+                    }
                 }
             }
-        }
 
-        loop {
-            match tokio::time::timeout(Duration::from_secs(1), ws_reader.next()).await {
-                Ok(Some(Ok(message))) => {
-                    let msg_debug = WsMessageDebug::from_message(&message);
-                    let result = handle_client_message(
-                        message,
-                        &mut session_opt,
-                        &mut sink_for_reader,
-                        &engine_for_reader,
-                        &msg_tx,
-                        &mut current_engine,
-                        &transcription_options,
-                        &mut codec,
-                        &mut boundary_vad,
-                    );
-                    if let Some(debug) = ws_debug.as_mut() {
-                        debug.observe(current_engine, &msg_debug, result.is_ok());
+            loop {
+                match tokio::time::timeout(Duration::from_secs(1), ws_reader.next()).await {
+                    Ok(Some(Ok(message))) => {
+                        let msg_debug = WsMessageDebug::from_message(&message);
+                        let result = handle_client_message(
+                            message,
+                            &mut session_opt,
+                            &mut sink_for_reader,
+                            &engine_for_reader,
+                            &msg_tx,
+                            &mut current_engine,
+                            &transcription_options,
+                            &mut codec,
+                            &mut boundary_vad,
+                            &mut requested_language,
+                        );
+                        if let Some(debug) = ws_debug.as_mut() {
+                            debug.observe(current_engine, &msg_debug, result.is_ok());
+                        }
+                        match result {
+                            Ok(ClientAction::Continue) => {}
+                            Ok(ClientAction::Draining) => return true,
+                            Ok(ClientAction::Disconnected | ClientAction::Overloaded) => break,
+                            Err(err) => {
+                                // Protocol errors and `stop` still finalize for
+                                // a connected client (legacy stop semantics).
+                                eprintln!("[ears-server] reader error: {err}");
+                                if let Some(sess) = session_opt.take() {
+                                    sess.request_stop();
+                                }
+                                return true;
+                            }
+                        }
                     }
-                    match result {
-                        Ok(ClientAction::Continue) => {}
-                        Ok(ClientAction::Draining) => return,
-                        Err(err) => {
-                            eprintln!("[ears-server] reader error: {err}");
-                            break;
+                    Ok(Some(Err(e))) => {
+                        eprintln!("[ears-server] WebSocket error: {e}");
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        sink_for_reader.tick();
+                        if let Some(debug) = ws_debug.as_mut() {
+                            debug.maybe_log(current_engine);
                         }
                     }
                 }
-                Ok(Some(Err(e))) => {
-                    eprintln!("[ears-server] WebSocket error: {e}");
-                    if let Some(sess) = session_opt.take() {
-                        sess.request_stop();
+            }
+            // The client left (close frame, end of stream or read error) or its
+            // audio was refused: no Final can be delivered or would be honest, so
+            // engines discard queued audio and release their session permit
+            // instead of decoding it (trx-tf91.2). Dropping the session
+            // disconnects its queue and wakes an idle worker.
+            sink_for_reader.cancel_all();
+            drop(session_opt.take());
+            false
+        }
+        .await;
+        drop(session_opt);
+        if finalizing {
+            let _ = finalizing_tx.send(());
+            // The engine is finalizing (drain or stop). Frames after that
+            // barrier are discarded, but a client that leaves meanwhile still
+            // cancels the work instead of leaving it to the deadline.
+            loop {
+                match ws_reader.next().await {
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                        sink_for_reader.cancel_all();
+                        break;
                     }
-                    break;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    if let Some(debug) = ws_debug.as_mut() {
-                        debug.maybe_log(current_engine);
-                    }
+                    Some(Ok(_)) => {}
                 }
             }
-        }
-        if let Some(sess) = session_opt.take() {
-            sess.request_stop();
         }
     });
 
     // An engine Close must release an idle reader. After reader exit, bound
     // finalization and writes; expiry is never evidence of a successful drain.
     tokio::select! {
-        _ = &mut writer => {
-            reader.abort();
-            let _ = reader.await;
-        }
-        _ = &mut reader => {
+        _ = &mut writer => {}
+        _ = &mut finalizing_rx => {
             if tokio::time::timeout(finish_timeout, &mut writer).await.is_err() {
                 eprintln!("[ears-server] session {session_id} finalization timed out; no ACK synthesized");
                 writer.abort();
@@ -640,7 +760,11 @@ async fn run_connection(
             }
         }
     }
+    reader.abort();
+    let _ = reader.await;
 
+    // Nothing can be delivered any more; retired or late sessions stop too.
+    sink.cancel_all();
     if let Some(ref reg) = registry_clone {
         reg.unregister_stream(session_id);
     }
@@ -882,6 +1006,10 @@ const SESSION_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 enum ClientAction {
     Continue,
     Draining,
+    /// The client sent a close frame; its sessions are cancelled.
+    Disconnected,
+    /// The engine refused audio (bounded queue full); the stream is cancelled.
+    Overloaded,
 }
 
 fn handle_client_message(
@@ -894,13 +1022,14 @@ fn handle_client_message(
     transcription: &TranscriptionOptions,
     codec: &mut SessionCodec,
     boundary_vad: &mut vad::BoundaryVad,
+    requested_language: &mut Option<String>,
 ) -> Result<ClientAction> {
     match msg {
         Message::Binary(data) => {
             if data.is_empty() {
                 return Ok(ClientAction::Continue);
             }
-            let chunk = match codec {
+            let mut chunk = match codec {
                 SessionCodec::Pcm => {
                     if data.len() % 4 != 0 {
                         send_error(
@@ -933,11 +1062,8 @@ fn handle_client_message(
                 );
                 return Err(anyhow!("nonfinite audio sample"));
             }
-            // Detect at the single engine-agnostic ingress. Engines may take
-            // ownership of emitting a boundary when they must flush first.
-            let speech_boundary = boundary_vad.observe(&chunk);
             if session.is_none() {
-                *session = allocate_session(engine_manager, *current_engine, sink.clone(), msg_tx)?;
+                *session = allocate_session(engine_manager, *current_engine, sink, msg_tx, false);
                 if session.is_none() {
                     eprintln!("[ears-server] failed to allocate session when receiving audio");
                     return Ok(ClientAction::Continue);
@@ -948,8 +1074,21 @@ fn handle_client_message(
                     );
                 }
             }
-            if let Some(sess) = session.as_ref() {
-                sess.send_audio(chunk)?;
+            if let Some(sess) = session.as_mut() {
+                // Both the boundary detector and decoder need the same PCM.
+                sess.prepare_audio(&mut chunk);
+                let speech_boundary = boundary_vad.observe(&chunk);
+                if let Err(err) = sess.send_audio(chunk) {
+                    // Accepted audio was lost, so no honest Final exists. Tell
+                    // the client and cancel instead of decoding a backlog
+                    // (trx-tf91.2).
+                    eprintln!("[ears-server] engine did not accept audio: {err:#}");
+                    send_error(
+                        msg_tx,
+                        "engine overloaded; audio was dropped and the stream cannot be finalized",
+                    );
+                    return Ok(ClientAction::Overloaded);
+                }
                 if let Some(active) = speech_boundary {
                     let engine_will_emit = sess.send_speech_boundary(active)?;
                     if !engine_will_emit {
@@ -992,7 +1131,22 @@ fn handle_client_message(
                             send_error(msg_tx, "no active engine session to drain");
                         }
                     }
+                    crate::WebSocketCommand::EndUtterance => {
+                        // Close the turn the ingress detector opened; never a
+                        // second boundary for one turn, and none without speech.
+                        if boundary_vad.force_close() {
+                            if let Some(sess) = session.as_ref() {
+                                if !sess.send_speech_boundary(false)? {
+                                    sink.handle_message(WebSocketMessage::Speech {
+                                        active: false,
+                                        timestamp: current_timestamp(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     crate::WebSocketCommand::SetLanguage { lang } => {
+                        *requested_language = Some(lang.clone());
                         if let Some(sess) = session.as_mut() {
                             if sess.supports_language() {
                                 if let Err(err) = sess.set_language(lang.clone()) {
@@ -1000,20 +1154,26 @@ fn handle_client_message(
                                     send_error(msg_tx, &err.to_string());
                                 }
                             } else {
-                                send_status(sink, transcription, *current_engine);
+                                send_status(
+                                    sink,
+                                    transcription,
+                                    *current_engine,
+                                    engine_manager.offers(),
+                                );
                             }
                         }
                     }
                     crate::WebSocketCommand::Restart => {
                         if let Some(new_session) =
-                            allocate_session(engine_manager, *current_engine, sink.clone(), msg_tx)?
+                            allocate_session(engine_manager, *current_engine, sink, msg_tx, true)
                         {
+                            // The old session finalizes first; its output
+                            // precedes the new announcement (trx-pyjn).
                             if let Some(old) = session.take() {
                                 old.request_stop();
                             }
+                            reapply_language(new_session.as_ref(), requested_language);
                             *session = Some(new_session);
-                            send_engine_changed(sink, *current_engine);
-                            send_capabilities(sink, session.as_deref());
                         }
                     }
                     crate::WebSocketCommand::SetEngine { engine } => {
@@ -1027,40 +1187,44 @@ fn handle_client_message(
                                 send_error(msg_tx, "engine not available");
                             } else if kind != *current_engine {
                                 eprintln!("[ears-server] SetEngine: switching to {kind:?}...");
-                                match allocate_session(engine_manager, kind, sink.clone(), msg_tx) {
-                                    Ok(Some(new_session)) => {
+                                match allocate_session(engine_manager, kind, sink, msg_tx, true) {
+                                    Some(new_session) => {
+                                        // The old session keeps its own sink: its
+                                        // Final precedes the new enginechanged and
+                                        // its close no longer closes the socket
+                                        // (trx-pyjn).
                                         if let Some(old) = session.take() {
                                             old.request_stop();
                                         }
+                                        reapply_language(new_session.as_ref(), requested_language);
                                         *session = Some(new_session);
                                         *current_engine = kind;
-                                        send_engine_changed(sink, kind);
-                                        send_capabilities(sink, session.as_deref());
                                         eprintln!(
                                             "[ears-server] SetEngine: successfully switched to {kind:?}"
                                         );
                                     }
-                                    Ok(None) => {
+                                    None => {
                                         eprintln!(
-                                            "[ears-server] SetEngine: allocate_session returned None (busy?)"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "[ears-server] SetEngine: allocate_session error: {err}"
+                                            "[ears-server] SetEngine: no session for {kind:?}; keeping {:?}",
+                                            *current_engine
                                         );
                                     }
                                 }
                             } else {
                                 send_engine_changed(sink, kind);
-                                send_capabilities(sink, session.as_deref());
+                                send_capabilities(sink, session.as_deref(), engine_manager);
                             }
                         } else {
                             send_error(msg_tx, "unknown engine");
                         }
                     }
                     crate::WebSocketCommand::GetStatus => {
-                        send_status(sink, transcription, *current_engine);
+                        send_status(
+                            sink,
+                            transcription,
+                            *current_engine,
+                            engine_manager.offers(),
+                        );
                     }
                     crate::WebSocketCommand::SetVadTimeout { .. } => {
                         // Not adjustable per-session for now; ignore gracefully.
@@ -1099,34 +1263,51 @@ fn handle_client_message(
                 send_error(msg_tx, "invalid drain request_id (expected a nonzero u64)");
             }
         }
-        Message::Close(_) => {
-            if let Some(sess) = session.take() {
-                sess.request_stop();
-            }
-            return Err(anyhow!("client closed connection"));
-        }
+        Message::Close(_) => return Ok(ClientAction::Disconnected),
         _ => {}
     }
 
     Ok(ClientAction::Continue)
 }
 
+/// Allocate a session with its own sink on this connection. When `announce`
+/// is set, `enginechanged` + `capabilities` go out in the session's output
+/// order, i.e. after any retiring session's final output.
 fn allocate_session(
     manager: &EngineManager,
     engine: EngineKind,
-    sink: SessionSink,
+    connection: &SessionSink,
     msg_tx: &mpsc::UnboundedSender<Message>,
-) -> Result<Option<Box<dyn EngineSession>>> {
-    match manager.allocate(engine, sink) {
-        Ok(Some(session)) => Ok(Some(session)),
+    announce: bool,
+) -> Option<Box<dyn EngineSession>> {
+    let mut session_sink = connection.session_sink();
+    match manager.allocate(engine, session_sink.clone()) {
+        Ok(Some(session)) => {
+            session_sink.activate();
+            if announce {
+                send_engine_changed(&mut session_sink, engine);
+                send_capabilities(&mut session_sink, Some(session.as_ref()), manager);
+            }
+            Some(session)
+        }
         Ok(None) => {
             send_error(msg_tx, "server busy - maximum concurrent sessions reached");
-            Ok(None)
+            None
         }
         Err(err) => {
             eprintln!("[ears-server] failed to allocate session: {err}");
             send_error(msg_tx, "internal server error");
-            Ok(None)
+            None
+        }
+    }
+}
+
+/// Carry the connection's requested language over to a new session.
+fn reapply_language(session: &dyn EngineSession, requested: &Option<String>) {
+    let Some(lang) = requested else { return };
+    if session.supports_language() && session.languages().iter().any(|code| code == lang) {
+        if let Err(err) = session.set_language(lang.clone()) {
+            eprintln!("[ears-server] could not re-apply language {lang} after switch: {err}");
         }
     }
 }
@@ -1138,16 +1319,33 @@ pub(crate) fn current_timestamp() -> f64 {
         .as_secs_f64()
 }
 
-fn send_capabilities(sink: &mut SessionSink, session: Option<&dyn EngineSession>) {
-    let features = if session.is_some_and(EngineSession::supports_ordered_drain) {
-        vec![crate::DICTATION_DRAIN_CAPABILITY.to_string()]
-    } else {
-        vec![]
-    };
-    sink.handle_message(WebSocketMessage::Capabilities { features });
+fn send_capabilities(
+    sink: &mut SessionSink,
+    session: Option<&dyn EngineSession>,
+    manager: &EngineManager,
+) {
+    let mut features = Vec::new();
+    if session.is_some_and(EngineSession::supports_ordered_drain) {
+        features.push(crate::DICTATION_DRAIN_CAPABILITY.to_string());
+    }
+    if session.is_some() {
+        features.push(crate::UTTERANCE_END_CAPABILITY.to_string());
+    }
+    let offered = session.filter(|session| session.supports_language());
+    sink.handle_message(WebSocketMessage::Capabilities {
+        features,
+        languages: offered.map(EngineSession::languages).unwrap_or_default(),
+        language: offered.and_then(EngineSession::initial_language),
+        engines: manager.offers(),
+    });
 }
 
-fn send_status(sink: &mut SessionSink, transcription: &TranscriptionOptions, engine: EngineKind) {
+fn send_status(
+    sink: &mut SessionSink,
+    transcription: &TranscriptionOptions,
+    engine: EngineKind,
+    engines: Vec<crate::EngineOffer>,
+) {
     let status = WebSocketMessage::Status {
         paused: false,
         vad: transcription.vad,
@@ -1155,6 +1353,7 @@ fn send_status(sink: &mut SessionSink, transcription: &TranscriptionOptions, eng
         vad_timeout: transcription.vad_timeout,
         lang: None,
         engine: Some(engine.as_str().to_string()),
+        engines,
     };
     sink.handle_message(status);
 }
@@ -1169,20 +1368,62 @@ fn send_error(msg_tx: &mpsc::UnboundedSender<Message>, message: &str) {
     ));
 }
 
+/// How long a retired engine session (after `setengine`/`restart`) may keep
+/// finalizing before its output is dropped and the new session's output flows.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Output channel of one WebSocket connection, and the per-session view handed
+/// to engines.
+///
+/// A connection sink (`new`/`with_broadcast`) forwards everything directly and
+/// its `close` closes the socket. The server derives one session sink per
+/// allocated engine session (`session_sink` + `activate`). Session output is
+/// ordered by allocation: a retired session's remaining output (its flushed
+/// words and `Final`) is forwarded first, the next session's output is held
+/// until then, and only the newest session's `close` closes the socket. A
+/// retired session that does not finish within [`HANDOFF_TIMEOUT`] is
+/// dropped from the order and reported cancelled (trx-pyjn).
 #[derive(Clone)]
 pub(crate) struct SessionSink {
     inner: Arc<SessionSinkInner>,
+    /// `None` for the connection sink, else this session's allocation number.
+    session: Option<u64>,
+}
+
+struct SessionSinkInner {
+    sender: mpsc::UnboundedSender<Message>,
+    session_id: Option<u64>,
+    registry: Option<listener::StreamRegistry>,
+    /// Set when the client has left; engines stop decoding (trx-tf91.2).
+    cancelled: std::sync::atomic::AtomicBool,
+    next_session: std::sync::atomic::AtomicU64,
+    handoff: std::sync::Mutex<Handoff>,
+}
+
+#[derive(Default)]
+struct Handoff {
+    /// Activated sessions whose output is not complete, in allocation order.
+    /// The front one owns the socket output.
+    order: std::collections::VecDeque<u64>,
+    /// Sessions that called `close` while not yet at the front.
+    closed: std::collections::HashSet<u64>,
+    /// Output of sessions waiting behind the front one.
+    held: std::collections::HashMap<u64, Vec<WebSocketMessage>>,
+    /// Sessions dropped from the order by the hand-off deadline.
+    expired: std::collections::HashSet<u64>,
+    /// When the front session was retired (a newer session exists).
+    retiring_since: Option<Instant>,
+}
+
+enum Forward {
+    Send,
+    Hold,
+    Drop,
 }
 
 impl SessionSink {
     pub(crate) fn new(sender: mpsc::UnboundedSender<Message>) -> Self {
-        Self {
-            inner: Arc::new(SessionSinkInner {
-                sender,
-                session_id: None,
-                registry: None,
-            }),
-        }
+        Self::build(sender, None, None)
     }
 
     pub(crate) fn with_broadcast(
@@ -1190,39 +1431,171 @@ impl SessionSink {
         session_id: u64,
         registry: listener::StreamRegistry,
     ) -> Self {
+        Self::build(sender, Some(session_id), Some(registry))
+    }
+
+    fn build(
+        sender: mpsc::UnboundedSender<Message>,
+        session_id: Option<u64>,
+        registry: Option<listener::StreamRegistry>,
+    ) -> Self {
         Self {
             inner: Arc::new(SessionSinkInner {
                 sender,
-                session_id: Some(session_id),
-                registry: Some(registry),
+                session_id,
+                registry,
+                cancelled: Default::default(),
+                next_session: std::sync::atomic::AtomicU64::new(1),
+                handoff: Default::default(),
             }),
+            session: None,
         }
     }
 
-    pub(crate) fn close(&self) {
-        let _ = self.inner.sender.send(Message::Close(None));
+    /// A sink for one engine session on this connection. It takes part in the
+    /// output order only after `activate`.
+    pub(crate) fn session_sink(&self) -> Self {
+        let number = self
+            .inner
+            .next_session
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            inner: self.inner.clone(),
+            session: Some(number),
+        }
     }
-}
 
-impl TranscriptionSink for SessionSink {
-    fn handle_message(&mut self, message: WebSocketMessage) {
+    /// Make an allocated session the newest; any older active session is
+    /// retiring from now on.
+    pub(crate) fn activate(&self) {
+        let Some(number) = self.session else { return };
+        let mut handoff = self.inner.handoff.lock().unwrap();
+        if !handoff.order.is_empty() && handoff.retiring_since.is_none() {
+            handoff.retiring_since = Some(Instant::now());
+        }
+        handoff.order.push_back(number);
+    }
+
+    /// True once the client has left or this session's output was dropped.
+    /// Engines check it between decoding steps and stop without a Final; no
+    /// one can receive it.
+    #[allow(dead_code)] // unused by engines that do not poll it / engine-less builds
+    pub(crate) fn is_cancelled(&self) -> bool {
+        if self
+            .inner
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.inner.sender.is_closed()
+        {
+            return true;
+        }
+        self.session
+            .is_some_and(|number| self.inner.handoff.lock().unwrap().expired.contains(&number))
+    }
+
+    /// The client is gone: every session on this connection stops decoding.
+    pub(crate) fn cancel_all(&self) {
+        self.inner
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Apply the hand-off deadline even when no engine produces output.
+    pub(crate) fn tick(&self) {
+        let mut handoff = self.inner.handoff.lock().unwrap();
+        self.expire(&mut handoff);
+    }
+
+    #[allow(dead_code)] // unused by engines that do not poll it / engine-less builds
+    pub(crate) fn close(&self) {
+        let Some(number) = self.session else {
+            let _ = self.inner.sender.send(Message::Close(None));
+            return;
+        };
+        let mut handoff = self.inner.handoff.lock().unwrap();
+        if !handoff.order.contains(&number) {
+            return; // never activated, or expired: not the socket's owner
+        }
+        handoff.closed.insert(number);
+        self.advance(&mut handoff);
+    }
+
+    /// Pop finished sessions off the front, releasing the next session's held
+    /// output; closing the socket when the newest session finished.
+    fn advance(&self, handoff: &mut Handoff) {
+        while let Some(&front) = handoff.order.front() {
+            if !handoff.closed.remove(&front) {
+                break;
+            }
+            handoff.order.pop_front();
+            handoff.held.remove(&front);
+            self.promote(handoff);
+            if handoff.order.is_empty() {
+                let _ = self.inner.sender.send(Message::Close(None));
+            }
+        }
+    }
+
+    /// A new front session: forward its held output.
+    fn promote(&self, handoff: &mut Handoff) {
+        handoff.retiring_since = (handoff.order.len() > 1).then(Instant::now);
+        if let Some(&front) = handoff.order.front() {
+            for message in handoff.held.remove(&front).unwrap_or_default() {
+                self.forward(message);
+            }
+        }
+    }
+
+    fn expire(&self, handoff: &mut Handoff) {
+        while handoff
+            .retiring_since
+            .is_some_and(|since| since.elapsed() >= HANDOFF_TIMEOUT)
+        {
+            let Some(front) = handoff.order.pop_front() else {
+                break;
+            };
+            eprintln!(
+                "[ears-server] retired engine session did not finish within {HANDOFF_TIMEOUT:?}; dropping its output"
+            );
+            handoff.closed.remove(&front);
+            handoff.held.remove(&front);
+            handoff.expired.insert(front);
+            self.promote(handoff);
+            self.advance(handoff);
+        }
+    }
+
+    fn forward(&self, message: WebSocketMessage) {
         if let Ok(json) = serde_json::to_string(&message) {
-            if self.inner.sender.send(Message::text(json.clone())).is_err() {
+            if self.inner.sender.send(Message::text(json)).is_err() {
                 eprintln!("[ears-server] failed to forward message to websocket writer");
             }
         }
-
         if let (Some(session_id), Some(registry)) = (self.inner.session_id, &self.inner.registry) {
             let _ = registry.broadcast_message(session_id, &message);
         }
     }
 }
 
-#[derive(Clone)]
-struct SessionSinkInner {
-    sender: mpsc::UnboundedSender<Message>,
-    session_id: Option<u64>,
-    registry: Option<listener::StreamRegistry>,
+impl TranscriptionSink for SessionSink {
+    fn handle_message(&mut self, message: WebSocketMessage) {
+        let Some(number) = self.session else {
+            self.forward(message);
+            return;
+        };
+        let mut handoff = self.inner.handoff.lock().unwrap();
+        self.expire(&mut handoff);
+        let decision = match handoff.order.front() {
+            Some(&front) if front == number => Forward::Send,
+            _ if handoff.order.contains(&number) => Forward::Hold,
+            _ => Forward::Drop,
+        };
+        match decision {
+            Forward::Send => self.forward(message),
+            Forward::Hold => handoff.held.entry(number).or_default().push(message),
+            Forward::Drop => {}
+        }
+    }
 }
 
 fn decode_audio_chunk(data: &[u8]) -> Vec<f32> {
@@ -1370,12 +1743,18 @@ mod drain_tests {
         accepted: Arc<Mutex<Vec<f32>>>,
         drains: Arc<Mutex<Vec<u64>>>,
         permits: Arc<Semaphore>,
+        languages: Vec<String>,
+        /// Per-chunk decode cost; the worker honours `SessionSink::is_cancelled`
+        /// like the real engines.
+        slow_audio: Option<Duration>,
+        /// Model label this fake reports, as a real engine reports its export.
+        label: Option<String>,
     }
 
     impl FakeEngine {
         fn new(supported: bool) -> Self {
             Self {
-                kind: EngineKind::Kyutai,
+                kind: EngineKind::TestPrimary,
                 supported,
                 mode: Mode::Normal,
                 gate: None,
@@ -1384,6 +1763,9 @@ mod drain_tests {
                 accepted: Arc::new(Mutex::new(vec![])),
                 drains: Arc::new(Mutex::new(vec![])),
                 permits: Arc::new(Semaphore::new(1)),
+                languages: vec![],
+                slow_audio: None,
+                label: None,
             }
         }
     }
@@ -1399,6 +1781,7 @@ mod drain_tests {
         supported: bool,
         reject: bool,
         kind: EngineKind,
+        languages: Vec<String>,
     }
 
     impl EngineSession for FakeSession {
@@ -1412,7 +1795,13 @@ mod drain_tests {
             Ok(())
         }
         fn supports_language(&self) -> bool {
-            false
+            !self.languages.is_empty()
+        }
+        fn languages(&self) -> Vec<String> {
+            self.languages.clone()
+        }
+        fn initial_language(&self) -> Option<String> {
+            self.languages.first().cloned()
         }
         fn supports_ordered_drain(&self) -> bool {
             self.supported
@@ -1432,6 +1821,9 @@ mod drain_tests {
         fn kind(&self) -> EngineKind {
             self.kind
         }
+        fn label(&self) -> Option<String> {
+            self.label.clone()
+        }
         fn allocate(&self, mut sink: SessionSink) -> Result<Option<Box<dyn EngineSession>>> {
             let Ok(permit) = self.permits.clone().try_acquire_owned() else {
                 return Ok(None);
@@ -1442,8 +1834,16 @@ mod drain_tests {
                 let _permit = permit;
                 let mut text = Vec::new();
                 while let Ok(command) = rx.recv() {
+                    if sink.is_cancelled() {
+                        // Like the real worker wrappers: no Final, but close.
+                        sink.close();
+                        return;
+                    }
                     match command {
                         Command::Audio(pcm) => {
+                            if let Some(cost) = engine.slow_audio {
+                                std::thread::sleep(cost);
+                            }
                             engine.accepted.lock().unwrap().extend(&pcm);
                             text.extend(pcm.iter().map(|n| n.to_string()));
                             if engine.mode == Mode::CloseOnAudio {
@@ -1494,6 +1894,7 @@ mod drain_tests {
                 supported: self.supported,
                 reject: self.mode == Mode::RejectDrain,
                 kind: self.kind,
+                languages: self.languages.clone(),
             })))
         }
     }
@@ -1552,9 +1953,9 @@ mod drain_tests {
         assert_eq!(
             caps["features"],
             if engine.supported {
-                json!(["dictation-drain/1"])
+                json!(["dictation-drain/1", "utterance-end/1"])
             } else {
-                json!([])
+                json!(["utterance-end/1"])
             }
         );
         assert_eq!(next_json(&mut client).await["type"], "status");
@@ -1571,6 +1972,87 @@ mod drain_tests {
             Message::Text(text) => serde_json::from_str(&text).unwrap(),
             other => panic!("expected JSON, got {other:?}"),
         }
+    }
+
+    /// Live language selection is offered only when the allocated engine
+    /// reports its exact codes; legacy/fixed-language engines omit the field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_capabilities_advertise_live_languages_only_when_offered() {
+        for (languages, expected) in [
+            (vec![], None),
+            (
+                vec!["auto".to_string(), "de".to_string()],
+                Some(json!(["auto", "de"])),
+            ),
+        ] {
+            let mut engine = FakeEngine::new(true);
+            engine.languages = languages;
+            let mut manager = EngineManager::new();
+            manager.register(Arc::new(engine.clone()));
+            let (mut client, _server, _registry) =
+                connect(manager, engine.kind, Duration::from_millis(500)).await;
+            client
+                .send(Message::text(r#"{"type":"getstatus"}"#))
+                .await
+                .unwrap();
+            assert_eq!(next_json(&mut client).await["type"], "enginechanged");
+            let caps = next_json(&mut client).await;
+            assert_eq!(caps["type"], "capabilities");
+            assert_eq!(caps.get("languages").cloned(), expected);
+            assert_eq!(
+                caps.get("language").cloned(),
+                expected.as_ref().map(|_| json!("auto"))
+            );
+        }
+    }
+
+    /// Only loaded engines are advertised, each with the label its engine
+    /// stated; a server with one engine therefore offers no switch, and a
+    /// catalogue the client invented can never appear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_capabilities_advertise_only_loaded_engines_with_their_labels() {
+        let mut primary = FakeEngine::new(true);
+        primary.label = Some("nemotron-3.5-asr-streaming-0.6b-onnx".into());
+        let mut secondary = FakeEngine::new(true);
+        secondary.kind = EngineKind::TestSecondary;
+        secondary.label = Some("moonshine-tiny-de-ft".into());
+        let mut manager = EngineManager::new();
+        manager.register(Arc::new(primary.clone()));
+        manager.register(Arc::new(secondary));
+        let (mut client, _server, _registry) =
+            connect(manager, primary.kind, Duration::from_millis(500)).await;
+        client
+            .send(Message::text(r#"{"type":"getstatus"}"#))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["type"], "enginechanged");
+        let caps = next_json(&mut client).await;
+        assert_eq!(
+            caps["engines"],
+            json!([
+                {"id": "test-primary", "label": "nemotron-3.5-asr-streaming-0.6b-onnx"},
+                {"id": "test-secondary", "label": "moonshine-tiny-de-ft"},
+            ])
+        );
+
+        // One loaded engine: it is still stated, so the client knows there is
+        // nothing to switch to instead of guessing.
+        let mut alone = FakeEngine::new(true);
+        alone.label = Some("nemotron-3.5-asr-streaming-0.6b-onnx".into());
+        let mut manager = EngineManager::new();
+        manager.register(Arc::new(alone.clone()));
+        let (mut client, _server, _registry) =
+            connect(manager, alone.kind, Duration::from_millis(500)).await;
+        client
+            .send(Message::text(r#"{"type":"getstatus"}"#))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["type"], "enginechanged");
+        let caps = next_json(&mut client).await;
+        assert_eq!(
+            caps["engines"],
+            json!([{"id": "test-primary", "label": "nemotron-3.5-asr-streaming-0.6b-onnx"}])
+        );
     }
 
     async fn closed(client: &mut Client) {
@@ -1700,7 +2182,7 @@ mod drain_tests {
         assert_eq!(next_json(&mut client).await["type"], "enginechanged");
         assert_eq!(
             next_json(&mut client).await["features"],
-            json!(["dictation-drain/1"])
+            json!(["dictation-drain/1", "utterance-end/1"])
         );
         assert_eq!(next_json(&mut client).await["type"], "final");
         assert_eq!(
@@ -1861,17 +2343,11 @@ mod drain_tests {
         .unwrap();
     }
 
-    #[cfg(feature = "moonshine")]
     #[tokio::test]
     async fn ws_engine_change_revokes_and_restores_capabilities() {
         let mut supported = FakeEngine::new(true);
-        supported.kind = EngineKind::Moonshine;
-        // This fixture intentionally does not close the shared sink on an old
-        // engine Stop. The unrelated production SetEngine shared-sink bug is
-        // not fixed or claimed tested here.
-        supported.quiet_stop = true;
-        let mut unsupported = FakeEngine::new(false);
-        unsupported.quiet_stop = true;
+        supported.kind = EngineKind::TestSecondary;
+        let unsupported = FakeEngine::new(false);
         let mut manager = EngineManager::new();
         manager.register(Arc::new(supported.clone()));
         manager.register(Arc::new(unsupported.clone()));
@@ -1884,33 +2360,43 @@ mod drain_tests {
         assert_eq!(next_json(&mut client).await["type"], "enginechanged");
         assert_eq!(
             next_json(&mut client).await["features"],
-            json!(["dictation-drain/1"])
+            json!(["dictation-drain/1", "utterance-end/1"])
         );
         assert_eq!(next_json(&mut client).await["type"], "status");
         // Same-engine selection also refreshes capabilities.
         client
             .send(Message::text(
-                r#"{"type":"setengine","engine":"moonshine"}"#,
+                r#"{"type":"setengine","engine":"test-secondary"}"#,
             ))
             .await
             .unwrap();
         assert_eq!(next_json(&mut client).await["type"], "enginechanged");
         assert_eq!(
             next_json(&mut client).await["features"],
-            json!(["dictation-drain/1"])
+            json!(["dictation-drain/1", "utterance-end/1"])
         );
         client
-            .send(Message::text(r#"{"type":"setengine","engine":"kyutai"}"#))
+            .send(Message::text(
+                r#"{"type":"setengine","engine":"test-primary"}"#,
+            ))
             .await
             .unwrap();
-        assert_eq!(next_json(&mut client).await["type"], "enginechanged");
-        assert_eq!(next_json(&mut client).await["features"], json!([]));
+        // The retired session's Final precedes the new announcement.
+        assert_eq!(next_json(&mut client).await["type"], "final");
+        assert_eq!(
+            next_json(&mut client).await["engine"],
+            json!("test-primary")
+        );
+        assert_eq!(
+            next_json(&mut client).await["features"],
+            json!(["utterance-end/1"])
+        );
         client
             .send(Message::text(r#"{"type":"drain","request_id":1}"#))
             .await
             .unwrap();
         assert_eq!(next_json(&mut client).await["type"], "error");
-        // Wait for the previous fixture worker's permit before reallocation.
+        // Wait for the previous worker's permit before reallocation.
         let permit = tokio::time::timeout(
             Duration::from_secs(2),
             supported.permits.clone().acquire_owned(),
@@ -1921,14 +2407,18 @@ mod drain_tests {
         drop(permit);
         client
             .send(Message::text(
-                r#"{"type":"setengine","engine":"moonshine"}"#,
+                r#"{"type":"setengine","engine":"test-secondary"}"#,
             ))
             .await
             .unwrap();
-        assert_eq!(next_json(&mut client).await["type"], "enginechanged");
+        assert_eq!(next_json(&mut client).await["type"], "final");
+        assert_eq!(
+            next_json(&mut client).await["engine"],
+            json!("test-secondary")
+        );
         assert_eq!(
             next_json(&mut client).await["features"],
-            json!(["dictation-drain/1"])
+            json!(["dictation-drain/1", "utterance-end/1"])
         );
         client
             .send(Message::text(r#"{"type":"drain","request_id":2}"#))
@@ -1941,5 +2431,213 @@ mod drain_tests {
         );
         closed(&mut client).await;
         cleaned(server, &registry, &supported).await;
+    }
+
+    /// trx-pyjn: switching engines on an open connection keeps it open. The old
+    /// session finalizes its accepted audio first; later audio reaches only
+    /// the new engine, and only the new session's close ends the connection.
+    #[tokio::test]
+    async fn ws_engine_switch_keeps_connection_and_routes_later_audio() {
+        let old = FakeEngine::new(true);
+        let mut new = FakeEngine::new(true);
+        new.kind = EngineKind::TestSecondary;
+        let mut manager = EngineManager::new();
+        manager.register(Arc::new(old.clone()));
+        manager.register(Arc::new(new.clone()));
+        let (mut client, server, registry) =
+            connect(manager, old.kind, Duration::from_millis(500)).await;
+        client
+            .send(Message::binary(1f32.to_le_bytes().to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["type"], "enginechanged");
+        assert_eq!(next_json(&mut client).await["type"], "capabilities");
+        client
+            .send(Message::text(
+                r#"{"type":"setengine","engine":"test-secondary"}"#,
+            ))
+            .await
+            .unwrap();
+        client
+            .send(Message::binary(2f32.to_le_bytes().to_vec()))
+            .await
+            .unwrap();
+        let old_final = next_json(&mut client).await;
+        assert_eq!(old_final, json!({"type":"final","text":"1","words":[]}));
+        assert_eq!(
+            next_json(&mut client).await,
+            json!({"type":"enginechanged","engine":"test-secondary"})
+        );
+        assert_eq!(next_json(&mut client).await["type"], "capabilities");
+        client
+            .send(Message::binary(3f32.to_le_bytes().to_vec()))
+            .await
+            .unwrap();
+        client
+            .send(Message::text(r#"{"type":"drain","request_id":9}"#))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["text"], "2 3");
+        assert_eq!(
+            next_json(&mut client).await,
+            json!({"type":"drained","request_id":9})
+        );
+        closed(&mut client).await;
+        cleaned(server, &registry, &new).await;
+        assert_eq!(*old.accepted.lock().unwrap(), [1.0]);
+        assert_eq!(*new.accepted.lock().unwrap(), [2.0, 3.0]);
+        let _ = old.permits.clone().try_acquire_owned().unwrap();
+    }
+
+    /// `restart` re-allocates the same engine; the old session's close must not
+    /// end the connection either.
+    #[tokio::test]
+    async fn ws_restart_keeps_connection_open() {
+        let mut engine = FakeEngine::new(true);
+        engine.permits = Arc::new(Semaphore::new(2));
+        let (mut client, server, registry) = setup(&engine).await;
+        client
+            .send(Message::binary(4f32.to_le_bytes().to_vec()))
+            .await
+            .unwrap();
+        client
+            .send(Message::text(r#"{"type":"restart"}"#))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["text"], "4");
+        assert_eq!(next_json(&mut client).await["type"], "enginechanged");
+        assert_eq!(next_json(&mut client).await["type"], "capabilities");
+        client
+            .send(Message::binary(5f32.to_le_bytes().to_vec()))
+            .await
+            .unwrap();
+        client
+            .send(Message::text(r#"{"type":"drain","request_id":3}"#))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["text"], "5");
+        assert_eq!(next_json(&mut client).await["type"], "drained");
+        closed(&mut client).await;
+        cleaned(server, &registry, &engine).await;
+    }
+
+    /// A retired session that never finishes cannot hold the new session's
+    /// output hostage: after the hand-off deadline the new output flows and
+    /// the stuck session is reported cancelled.
+    #[tokio::test]
+    async fn ws_stuck_retired_session_is_dropped_after_handoff_deadline() {
+        let mut stuck = FakeEngine::new(true);
+        stuck.quiet_stop = true; // finishes without closing its sink
+        let mut new = FakeEngine::new(true);
+        new.kind = EngineKind::TestSecondary;
+        let mut manager = EngineManager::new();
+        manager.register(Arc::new(stuck.clone()));
+        manager.register(Arc::new(new.clone()));
+        let (mut client, server, registry) =
+            connect(manager, stuck.kind, Duration::from_millis(500)).await;
+        client
+            .send(Message::text(
+                r#"{"type":"setengine","engine":"test-secondary"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["engine"], "test-primary");
+        assert_eq!(next_json(&mut client).await["type"], "capabilities");
+        let started = Instant::now();
+        // The idle reader tick releases the held announcement.
+        let changed = tokio::time::timeout(HANDOFF_TIMEOUT * 2, client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let changed: serde_json::Value = serde_json::from_str(changed.to_text().unwrap()).unwrap();
+        assert_eq!(changed["engine"], "test-secondary");
+        assert!(started.elapsed() >= HANDOFF_TIMEOUT - Duration::from_millis(200));
+        assert_eq!(next_json(&mut client).await["type"], "capabilities");
+        client
+            .send(Message::text(r#"{"type":"drain","request_id":4}"#))
+            .await
+            .unwrap();
+        assert_eq!(next_json(&mut client).await["type"], "final");
+        assert_eq!(next_json(&mut client).await["type"], "drained");
+        closed(&mut client).await;
+        cleaned(server, &registry, &new).await;
+    }
+
+    /// trx-tf91.2: a client that gives up while its drain is still being
+    /// finalized (overloaded engine) also cancels the work, well before the
+    /// finalization deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_disconnect_during_drain_cancels_before_deadline() {
+        let mut engine = FakeEngine::new(true);
+        engine.slow_audio = Some(Duration::from_millis(50));
+        let mut manager = EngineManager::new();
+        manager.register(Arc::new(engine.clone()));
+        let (mut client, server, registry) =
+            connect(manager, engine.kind, Duration::from_secs(10)).await;
+        for n in 0..100 {
+            client
+                .send(Message::binary((n as f32).to_le_bytes().to_vec()))
+                .await
+                .unwrap();
+        }
+        client
+            .send(Message::text(r#"{"type":"drain","request_id":5}"#))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(client);
+        let _permit = tokio::time::timeout(
+            Duration::from_millis(500),
+            engine.permits.clone().acquire_owned(),
+        )
+        .await
+        .expect("permit released within 500 ms of leaving mid-drain")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("connection ends long before the 10 s deadline")
+            .unwrap()
+            .unwrap();
+        assert!(registry.list_active_streams().is_empty());
+        assert!(
+            engine.drains.lock().unwrap().is_empty(),
+            "drain never reached"
+        );
+    }
+
+    /// trx-tf91.2: a client that disconnects mid-stream releases its session
+    /// permit within a bound, even with a backlog the engine has not decoded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_disconnect_mid_stream_cancels_backlog_and_releases_permit() {
+        let mut engine = FakeEngine::new(true);
+        engine.slow_audio = Some(Duration::from_millis(50));
+        let (mut client, server, registry) = setup(&engine).await;
+        // ~5 s of decoding backlog.
+        for n in 0..100 {
+            client
+                .send(Message::binary((n as f32).to_le_bytes().to_vec()))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(client);
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(registry.list_active_streams().is_empty());
+        let _permit = tokio::time::timeout(
+            Duration::from_millis(500),
+            engine.permits.clone().acquire_owned(),
+        )
+        .await
+        .expect("permit released within 500 ms of disconnect")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let decoded = engine.accepted.lock().unwrap().len();
+        assert!(decoded < 20, "backlog decoded after disconnect: {decoded}");
     }
 }

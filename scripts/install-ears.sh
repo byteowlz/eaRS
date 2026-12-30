@@ -25,15 +25,15 @@ esac
 # Engine selection
 echo ""
 echo "Select additional speech recognition engine:"
-echo "(Kyutai moshi is always enabled)"
+echo "(parakeet-rs Nemotron is always enabled)"
 echo "  1) none"
 echo "  2) transcribe-cpp (GGUF)"
-echo "  3) parakeet-rs (Nemotron)"
+echo "  3) moonshine (Tiny Streaming)"
 read -rp "Enter choice [1-3]: " engine_choice
 
 case "${engine_choice:-1}" in
 2) FEATURES+=("transcribe-cpp") ;;
-3) FEATURES+=("parakeet-rs") ;;
+3) FEATURES+=("moonshine") ;;
 *) ;;
 esac
 
@@ -48,7 +48,7 @@ fi
 if [ ${#FEATURES[@]} -eq 0 ]; then
     FEATURE_FLAG=()
     echo ""
-    echo "Building with default features (CPU, moshi)..."
+    echo "Building with default features (CPU, parakeet-rs)..."
 else
     FEATURE_STRING=$(IFS=,; echo "${FEATURES[*]}")
     FEATURE_FLAG=(--features "$FEATURE_STRING")

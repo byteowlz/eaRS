@@ -22,13 +22,10 @@ struct Args {
     #[arg(long)]
     bind: Option<String>,
 
-    /// Select default STT engine
-    #[arg(long, value_enum, default_value = "kyutai")]
-    engine: EngineArg,
-
-    /// Hugging Face repository for the speech-to-text model
-    #[arg(long, default_value = "kyutai/stt-1b-en_fr-candle")]
-    hf_repo: String,
+    /// Select default STT engine (parakeet-rs when this build includes it,
+    /// else moonshine)
+    #[arg(long, value_enum)]
+    engine: Option<EngineArg>,
 
     /// Force CPU execution instead of GPU/Metal
     #[arg(long, default_value_t = false)]
@@ -55,20 +52,16 @@ struct Args {
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
 
-    /// Also load the Kyutai model when another engine is the default, so
-    /// clients can switch to it. Kyutai is always loaded when it is the default.
-    #[arg(long, default_value_t = false)]
-    with_kyutai: bool,
-
-    /// Log transcriptions from language injection audio (for debugging)
-    #[arg(long, default_value_t = false)]
-    verbose_injection: bool,
-
-    /// Local Moonshine Tiny Streaming ORT bundle, including a fine-tuned
+    /// Local Moonshine Tiny or Small Streaming ORT bundle, including a fine-tuned
     /// decoder export. Unset downloads the public German base into HF_HOME/moonshine.
     #[cfg(feature = "moonshine")]
     #[arg(long)]
     moonshine_model: Option<String>,
+
+    /// Experimentally boost quiet Moonshine input before boundary detection.
+    #[cfg(feature = "moonshine")]
+    #[arg(long)]
+    moonshine_adaptive_gain: bool,
 
     /// parakeet-rs (Nemotron) model directory. Enables `--engine parakeet-rs`.
     #[cfg(feature = "parakeet-rs")]
@@ -79,6 +72,36 @@ struct Args {
     #[cfg(feature = "parakeet-rs")]
     #[arg(long)]
     parakeet_rs_lang: Option<String>,
+
+    /// parakeet-rs: ONNX Runtime intra-op threads for the shared Nemotron
+    /// sessions (0 = engine default 4). Raises real-time capacity on
+    /// many-core hosts.
+    #[cfg(feature = "parakeet-rs")]
+    #[arg(long)]
+    parakeet_rs_threads: Option<usize>,
+
+    /// Parakeet-TDT 0.6B v3 model directory (encoder-model.onnx, decoder_joint-model.onnx,
+    /// vocab.txt). Enables `--engine parakeet-tdt`; unset with that engine downloads the
+    /// pinned ONNX export into the HF cache.
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_model: Option<String>,
+
+    /// Parakeet-TDT: new audio between interim re-decodes of the current utterance
+    /// (0 disables interims). Default from [parakeet_tdt], else 1000.
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_interim_ms: Option<u64>,
+
+    /// Parakeet-TDT: independent model copies, i.e. utterances decoded at once.
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_instances: Option<usize>,
+
+    /// Parakeet-TDT: ONNX Runtime intra-op threads per model copy (0 = default 4).
+    #[cfg(feature = "parakeet-tdt")]
+    #[arg(long)]
+    parakeet_tdt_threads: Option<usize>,
 
     /// transcribe.cpp streaming GGUF model path. Enables `--engine transcribe-cpp`.
     #[cfg(feature = "transcribe-cpp")]
@@ -103,6 +126,8 @@ async fn main() -> Result<()> {
 }
 
 fn build_server_options(args: &Args) -> Result<server::ServerOptions> {
+    // Before touching config: an engine-less build must fail without side effects.
+    let default_engine = EngineArg::default_engine(args.engine)?;
     let config = AppConfig::load()?;
 
     let bind_addr = args
@@ -115,18 +140,17 @@ fn build_server_options(args: &Args) -> Result<server::ServerOptions> {
     transcription.vad = args.vad;
     transcription.boundary_vad = !args.no_boundary_vad;
     transcription.boundary_vad_hangover_ms = args.boundary_vad_hangover_ms;
-    transcription.verbose_injection = args.verbose_injection;
 
     Ok(server::ServerOptions {
         bind_addr,
-        hf_repo: args.hf_repo.clone(),
         cpu: args.cpu,
         transcription,
         max_parallel_sessions: args.max_sessions.max(1),
         enable_listener_mode: config.server.enable_listener_mode,
         listener_tokens: config.server.listener_tokens.clone(),
-        default_engine: args.engine,
-        with_kyutai: args.with_kyutai,
+        default_engine,
+        #[cfg(feature = "moonshine")]
+        moonshine_adaptive_gain: args.moonshine_adaptive_gain,
         #[cfg(feature = "moonshine")]
         moonshine_model_dir: args
             .moonshine_model
@@ -144,6 +168,18 @@ fn build_server_options(args: &Args) -> Result<server::ServerOptions> {
             .parakeet_rs_lang
             .clone()
             .or_else(|| Some(config.parakeet_rs.language.clone())),
+        #[cfg(feature = "parakeet-rs")]
+        parakeet_rs_threads: args
+            .parakeet_rs_threads
+            .unwrap_or(config.parakeet_rs.threads),
+        #[cfg(feature = "parakeet-tdt")]
+        parakeet_tdt: server::parakeet_tdt_options(
+            &config.parakeet_tdt,
+            args.parakeet_tdt_model.as_deref(),
+            args.parakeet_tdt_interim_ms,
+            args.parakeet_tdt_instances,
+            args.parakeet_tdt_threads,
+        ),
         #[cfg(feature = "transcribe-cpp")]
         transcribe_cpp_model: args
             .transcribe_cpp_model

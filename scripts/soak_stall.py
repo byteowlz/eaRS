@@ -326,7 +326,7 @@ def main() -> int:
     r = sub.add_parser("run")
     r.add_argument("--soak", required=True, help="directory written by `build`")
     r.add_argument("--server", default="ws://127.0.0.1:8765/")
-    r.add_argument("--engine", default=None, help="send setengine first (kyutai, parakeet-rs, ...)")
+    r.add_argument("--engine", default=None, help="send setengine first (parakeet-rs, moonshine, ...)")
     r.add_argument("--lang", default=None, help="send setlanguage first")
     r.add_argument("--speed", type=float, default=1.0, help="stream faster than real time")
     r.add_argument("--attribute", choices=["start_time", "sent"], default="sent",

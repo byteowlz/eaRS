@@ -9,7 +9,8 @@ from each model's HF card, except a tiny CURATION overlay (recommended flag +
 hand-written descriptions) that a stronger model cannot infer.
 
 For every `handy-computer/*-gguf` repo whose card declares
-`library_name: transcribe.cpp` and `transcribe_cpp.streaming: true`, it reads:
+`library_name: transcribe.cpp` and `transcribe_cpp.streaming: true` (or that
+CURATION lists with `offline: True`), it reads:
   - `language:`                    -> languages label
   - `transcribe_cpp.streaming`     -> streaming flag (filter)
   - the GGUF file list             -> quants + default-quant size
@@ -35,7 +36,9 @@ ORG = "handy-computer"
 CATALOG_VERSION = 1
 DEFAULT_QUANT_ORDER = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "F16", "F32"]
 
-# Editorial overlay: slug -> {recommended?, description?, default_quant?, hidden?}.
+# Editorial overlay: slug -> {recommended?, description?, default_quant?, hidden?,
+# offline?}. `offline: True` admits a model without a streaming path: eaRS
+# decodes each utterance at its end, with no interim text.
 # The only non-derivable data. Unlisted models still ship, with a generated
 # description and Q8_0 default.
 CURATION: dict[str, dict] = {
@@ -61,6 +64,16 @@ CURATION: dict[str, dict] = {
         "name": "Voxtral Mini 4B Realtime",
         "default_quant": "Q5_K_M",
         "description": "Highest accuracy, ~4.7x realtime; heavier 4B model",
+    },
+    "cohere-transcribe-2.0-nano": {
+        "offline": True,
+        "name": "Cohere Transcribe 2 Nano",
+        "description": "Accurate 14-language model; text appears at each pause, no interim",
+    },
+    "cohere-transcribe-2.0": {
+        "offline": True,
+        "name": "Cohere Transcribe 2",
+        "description": "Larger 2B Cohere model, 14 languages; text appears at each pause",
     },
     # Benchmarked unusable for streaming dictation (17-74% WER); hide from the
     # curated catalog while leaving them reachable by explicit slug.
@@ -131,12 +144,13 @@ def build() -> list[dict]:
         if not fm or fm.get("library_name") != "transcribe.cpp":
             continue
         tc = fm.get("transcribe_cpp") or {}
-        if not tc.get("streaming"):
-            continue  # eaRS only serves streaming models
+        cur = CURATION.get(slug, {})
+        streaming = bool(tc.get("streaming"))
+        if not streaming and not cur.get("offline"):
+            continue  # offline models only by explicit curation
         files = quant_files(api, repo_id, slug)
         if not files:
             continue
-        cur = CURATION.get(slug, {})
         if cur.get("hidden"):
             continue
         quant = pick_default_quant(files, cur.get("default_quant"))
@@ -148,11 +162,12 @@ def build() -> list[dict]:
                 "slug": slug,
                 "name": cur.get("name") or slug_to_name(slug),
                 "languages": languages_label(langs),
-                "streaming": True,
+                "streaming": streaming,
                 "default_quant": quant,
                 "default_size_mb": round(files[quant] / 1_000_000),
                 "description": cur.get("description")
-                or f"transcribe.cpp streaming model ({languages_label(langs)})",
+                or f"transcribe.cpp {'streaming' if streaming else 'offline'} model "
+                f"({languages_label(langs)})",
                 "recommended": bool(cur.get("recommended")),
             }
         )

@@ -1,42 +1,8 @@
 //! Atomic narrow config edits; never save a stale copy of the entire engine config.
-use anyhow::{Context, Result, ensure};
-use std::{fs, io::Write, path::Path};
+pub(super) use ears::config_edit::persist_edit;
 
-pub(super) fn persist_edit(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
-    // Follow an intentional dotfile symlink rather than replacing it.
-    let resolved = if path.exists() {
-        path.canonicalize()?
-    } else {
-        path.to_path_buf()
-    };
-    let original = match fs::read_to_string(&resolved) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    let updated = edit(&original)?;
-    let parent = resolved.parent().context("Config path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    if let Ok(metadata) = fs::metadata(&resolved) {
-        staged.as_file().set_permissions(metadata.permissions())?;
-    }
-    staged.write_all(updated.as_bytes())?;
-    staged.as_file().sync_all()?;
-    let current = match fs::read_to_string(&resolved) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(
-        current == original,
-        "config.toml changed during this edit; retry"
-    );
-    staged
-        .persist(&resolved)
-        .context("Cannot replace config.toml")?;
-    Ok(())
-}
+#[cfg(test)]
+use std::fs;
 
 #[cfg(test)]
 mod tests {

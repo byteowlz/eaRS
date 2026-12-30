@@ -12,7 +12,7 @@ use crate::replacement::dictionary_paths;
 use crate::replacement::transcript_history_dir;
 use crate::virtual_keyboard::SpecialKey;
 use crate::virtual_keyboard::VirtualKeyboard;
-use crate::virtual_keyboard::create_virtual_keyboard;
+use crate::virtual_keyboard::create_virtual_keyboard_with;
 use anyhow::Context;
 use anyhow::Result;
 use serde_json::Value;
@@ -412,10 +412,105 @@ impl VirtualKeyboard for ClipboardKeyboard {
     }
 }
 
+/// The OS permission prompt for typing is shown at most once per process.
+static INSERTION_PROMPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// How often an unavailable cursor keyboard is retried while text arrives.
+const KEYBOARD_RETRY: Duration = Duration::from_secs(2);
+
+type KeyboardFactory = Box<dyn FnMut(bool) -> Result<Box<dyn VirtualKeyboard>>>;
+
+/// Cursor insertion that survives a missing permission (macOS Accessibility,
+/// Linux uinput). Without it the engine keeps running, so shortcuts and wake
+/// still work: text is not typed, the problem is reported once, and creation
+/// is retried without prompting again until it succeeds.
+struct DeferredKeyboard {
+    inner: Option<Box<dyn VirtualKeyboard>>,
+    create: KeyboardFactory,
+    retry: Duration,
+    last_attempt: Option<Instant>,
+    /// Unavailability not yet reported; `reported` holds it back until recovery.
+    problem: Arc<std::sync::Mutex<Option<String>>>,
+    reported: bool,
+}
+
+impl DeferredKeyboard {
+    fn new(
+        create: KeyboardFactory,
+        retry: Duration,
+        prompt: bool,
+        problem: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Self {
+        let mut keyboard = Self {
+            inner: None,
+            create,
+            retry,
+            last_attempt: None,
+            problem,
+            reported: false,
+        };
+        keyboard.attempt(prompt);
+        keyboard
+    }
+
+    fn attempt(&mut self, prompt: bool) {
+        self.last_attempt = Some(Instant::now());
+        match (self.create)(prompt) {
+            Ok(keyboard) => {
+                if self.reported {
+                    vlog!("text insertion is available again");
+                }
+                self.inner = Some(keyboard);
+                self.reported = false;
+                *self.problem.lock().unwrap() = None;
+            }
+            Err(err) => {
+                if !self.reported {
+                    self.reported = true;
+                    *self.problem.lock().unwrap() = Some(format!(
+                        "Text is not inserted: {err:#}. Shortcuts and wake keep working. \
+                         On macOS allow eaRS under System Settings > Privacy & Security > \
+                         Accessibility; on Linux join the 'input' group. eaRS retries automatically."
+                    ));
+                }
+            }
+        }
+    }
+
+    fn ready(&mut self) -> Option<&mut Box<dyn VirtualKeyboard>> {
+        if self.inner.is_none()
+            && self
+                .last_attempt
+                .is_none_or(|last| last.elapsed() >= self.retry)
+        {
+            self.attempt(false);
+        }
+        self.inner.as_mut()
+    }
+}
+
+impl VirtualKeyboard for DeferredKeyboard {
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        match self.ready() {
+            Some(keyboard) => keyboard.type_text(text),
+            None => Ok(()),
+        }
+    }
+
+    fn press_key(&mut self, key: SpecialKey) -> Result<()> {
+        match self.ready() {
+            Some(keyboard) => keyboard.press_key(key),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Insertion target with a switchable mode.
 pub struct Inserter {
     mode: InsertionMode,
     keyboard: Box<dyn VirtualKeyboard>,
+    /// An unreported reason why cursor insertion is unavailable.
+    problem: Arc<std::sync::Mutex<Option<String>>>,
     /// Kept when the mode is a clipboard mode so the session text can be read.
     clipboard: Option<Arc<std::sync::Mutex<String>>>,
     /// Settings test capture: recognised text reaches the UI only. No typing,
@@ -449,6 +544,7 @@ impl Inserter {
         Self {
             mode: InsertionMode::InsertAtCursor,
             keyboard,
+            problem: Default::default(),
             clipboard: None,
             preview: false,
         }
@@ -458,11 +554,17 @@ impl Inserter {
         let mut inserter = Self {
             mode,
             keyboard: Box::new(NullKeyboard),
+            problem: Default::default(),
             clipboard: None,
             preview: false,
         };
         inserter.set_mode(mode)?;
         Ok(inserter)
+    }
+
+    /// Why cursor insertion is unavailable, once per unavailable episode.
+    pub fn take_insertion_problem(&self) -> Option<String> {
+        self.problem.lock().unwrap().take()
     }
 
     pub fn mode(&self) -> InsertionMode {
@@ -483,10 +585,13 @@ impl Inserter {
         }
         match mode {
             InsertionMode::InsertAtCursor => {
-                self.keyboard = create_virtual_keyboard().context(
-                    "Failed to initialize virtual keyboard. \
-                     On Linux/Wayland, ensure you are in the 'input' group.",
-                )?;
+                let prompt = !INSERTION_PROMPTED.swap(true, std::sync::atomic::Ordering::SeqCst);
+                self.keyboard = Box::new(DeferredKeyboard::new(
+                    Box::new(create_virtual_keyboard_with),
+                    KEYBOARD_RETRY,
+                    prompt,
+                    self.problem.clone(),
+                ));
                 self.clipboard = None;
             }
             InsertionMode::Clipboard | InsertionMode::SendAsPrompt => {
@@ -606,6 +711,56 @@ pub(crate) mod tests {
             dictionary_paths: vec![path.to_string_lossy().to_string()],
             case_sensitive: false,
         })
+    }
+
+    #[test]
+    fn missing_insertion_permission_is_reported_once_and_recovers_without_reprompting() {
+        let recording = RecordingKeyboard::default();
+        let typed = recording.typed.clone();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let calls = prompts.clone();
+        let mut available = false;
+        let problem = Arc::new(Mutex::new(None));
+        let mut keyboard = DeferredKeyboard::new(
+            Box::new(move |prompt| {
+                calls.lock().unwrap().push(prompt);
+                if available {
+                    Ok(Box::new(recording.clone()) as Box<dyn VirtualKeyboard>)
+                } else {
+                    available = true; // granted after the first refusal
+                    Err(anyhow::anyhow!("no Accessibility permission"))
+                }
+            }),
+            Duration::ZERO,
+            true,
+            problem.clone(),
+        );
+        let reported = problem.lock().unwrap().take().unwrap();
+        assert!(
+            reported.contains("no Accessibility permission"),
+            "{reported}"
+        );
+        assert!(problem.lock().unwrap().is_none());
+        keyboard.type_text("hello").unwrap();
+        assert_eq!(*typed.lock().unwrap(), "hello");
+        assert_eq!(*prompts.lock().unwrap(), vec![true, false]);
+        assert!(problem.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn unavailable_insertion_drops_text_without_failing_and_stays_reported() {
+        let problem = Arc::new(Mutex::new(None));
+        let mut keyboard = DeferredKeyboard::new(
+            Box::new(|_| Err(anyhow::anyhow!("denied"))),
+            Duration::ZERO,
+            false,
+            problem.clone(),
+        );
+        assert!(problem.lock().unwrap().take().is_some());
+        keyboard.type_text("lost").unwrap();
+        keyboard.press_key(SpecialKey::Enter).unwrap();
+        // Reported once per episode, not on every retry.
+        assert!(problem.lock().unwrap().is_none());
     }
 
     pub(crate) fn silent_recorder() -> TranscriptRecorder {

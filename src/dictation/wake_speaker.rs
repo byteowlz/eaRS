@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod boundary_tests;
+pub mod local;
 mod process;
+pub mod trial;
 pub(crate) use process::execute as execute_command;
 
 /// What the gate is allowed to do with its verdict.
@@ -34,11 +36,17 @@ pub struct SpeakerConfig {
     /// Speaker-identification command; the WAV path is appended as the last argument.
     /// e.g. `["voqx", "identify", "--json", "--mode", "cpu"]`.
     pub command: Vec<String>,
+    /// In-process FASTDIAR annotation, explicitly configured; never falls back to a command.
+    pub local: Option<local::LocalConfig>,
     /// Expected voice_id, compared locally with the response; never appended to the command.
     pub identity: String,
     /// Score at or above which the voice counts as the enrolled speaker.
     pub threshold: f32,
     pub mode: SpeakerMode,
+    /// Live wake annotation. Absent keeps the original meaning (on whenever a command or
+    /// local profile is configured). Settings saves a speaker selection with `false`, so
+    /// choosing or enrolling a speaker never turns annotation on by itself.
+    pub enabled: Option<bool>,
     /// Audio shorter than this cannot be judged and resolves to `Unknown`.
     pub min_ms: u32,
     /// Give up after this long and treat the verdict as `Unknown`.
@@ -47,7 +55,7 @@ pub struct SpeakerConfig {
 
 impl SpeakerConfig {
     pub fn active(&self) -> bool {
-        !self.command.is_empty()
+        (!self.command.is_empty() || self.local.is_some()) && self.enabled != Some(false)
     }
 
     pub fn threshold(&self) -> f32 {
@@ -59,11 +67,7 @@ impl SpeakerConfig {
     }
 
     pub fn min_ms(&self) -> u32 {
-        if self.min_ms > 0 {
-            self.min_ms
-        } else {
-            3000
-        }
+        if self.min_ms > 0 { self.min_ms } else { 3000 }
     }
 
     pub fn timeout(&self) -> Duration {
@@ -131,6 +135,9 @@ impl Response {
 /// Run on a blocking annotation worker, never the capture/insertion thread.
 /// Process and parsing failures return Unknown; this function never changes dictation state.
 pub fn check(config: &SpeakerConfig, wav: &Path, pcm_ms: u32) -> SpeakerVerdict {
+    if config.local.is_some() {
+        return unknown("local backend requires the in-process worker; no command fallback");
+    }
     if !config.active() {
         return unknown("no speaker command configured");
     }
@@ -318,9 +325,11 @@ mod tests {
         }
         SpeakerConfig {
             command: vec![path.display().to_string()],
+            local: None,
             identity: "vox-tommy".into(),
             threshold: 0.6,
             mode: SpeakerMode::Annotate,
+            enabled: None,
             min_ms: 1000,
             timeout_ms: 4000,
         }

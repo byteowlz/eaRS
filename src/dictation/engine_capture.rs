@@ -1,10 +1,44 @@
 //! Capture ownership, retention and the transport cut; no detached audio consumer.
 use super::*;
 
+/// Quiet after speech before the client reports the end of an utterance:
+/// 250 ms at the detector's 16 kHz clock.
+const EARLY_END_SAMPLES_16K: u64 = 4_000;
+
 impl Engine {
+    /// Tell the server the speaker stopped as soon as the local detector hears
+    /// a short pause, so the engine's held-back last words are flushed while
+    /// the key is still held instead of on release or after the server's
+    /// coarser ingress detector. Once per pause; never before speech.
+    pub(super) fn end_utterance_on_local_pause(&mut self, generation: u64) {
+        if !self.auto_pause.utterance_end_supported
+            || self.auto_pause.local_pause.is_some()
+            || self.auto_pause.draining()
+            || !self.shared.is_capturing()
+            || self.shared.capture_generation() != generation
+        {
+            return;
+        }
+        let Some((voice, quiet)) = self
+            .auto_pause
+            .runtime
+            .as_ref()
+            .filter(|auto| auto.pauses_on_silence())
+            .and_then(|auto| auto.control.quiet_after_voice(generation))
+        else {
+            return;
+        };
+        if quiet < EARLY_END_SAMPLES_16K || self.auto_pause.ended_after_voice == Some(voice) {
+            return;
+        }
+        self.auto_pause.ended_after_voice = Some(voice);
+        self.send_text(serde_json::json!({"type": "endutterance"}).to_string());
+    }
+
     /// Serialize the scalar snapshot with physical hold and capture transitions.
     /// This observer never advances the detector or changes capture/drain policy.
     pub(super) fn emit_auto_pause_progress(&mut self, generation: u64) {
+        self.end_utterance_on_local_pause(generation);
         let capturing = self.shared.capturing.lock().unwrap();
         if !*capturing || self.shared.capture_generation() != generation {
             return;
@@ -125,6 +159,7 @@ impl Engine {
     pub(super) fn advance_capture(
         &mut self,
         audio_rx: &Receiver<Vec<f32>>,
+        encoder: &mut Option<kaudio::ogg_opus::Encoder>,
     ) -> Result<Option<Flow>> {
         if let Some(flow) = self.interrupted_drain()? {
             return Ok(Some(flow));
@@ -136,7 +171,7 @@ impl Engine {
         let generation = self.shared.capture_generation();
         if capturing
             && self.was_capturing
-            && self.auto_pause.runtime.is_some()
+            && self.auto_pause.pauses_on_silence()
             && self
                 .auto_pause
                 .capture_generation
@@ -147,8 +182,18 @@ impl Engine {
             return Ok(Some(Flow::Restart));
         }
         if capturing != self.was_capturing {
+            // A push-to-talk release is an explicit end: ask the server for the
+            // tail its model still holds instead of dropping it (trx-vfq5.11).
+            if !capturing {
+                if let Some(flow) = self.begin_release_drain(audio_rx, encoder)? {
+                    return Ok(Some(flow));
+                }
+                if self.auto_pause.local_pause.is_some() {
+                    return Ok(None);
+                }
+            }
             self.on_capture_edge(capturing)?;
-            if !capturing && self.auto_pause.runtime.is_some() {
+            if !capturing && self.auto_pause.pauses_on_silence() {
                 return Ok(Some(Flow::Restart));
             }
         }
@@ -188,7 +233,7 @@ impl Engine {
         });
     }
 
-    fn observe_capture(
+    pub(super) fn observe_capture(
         &mut self,
         chunk: &[f32],
         context: &CommitContext,
@@ -235,17 +280,21 @@ impl Engine {
         audio_rx: &Receiver<Vec<f32>>,
         encoder: &mut Option<kaudio::ogg_opus::Encoder>,
     ) -> Result<Option<Flow>> {
+        self.capture_batch_with(audio_rx, encoder, capture_context)
+    }
+
+    pub(super) fn capture_batch_with(
+        &mut self,
+        audio_rx: &Receiver<Vec<f32>>,
+        encoder: &mut Option<kaudio::ogg_opus::Encoder>,
+        mut read_context: impl FnMut(Option<String>) -> CommitContext,
+    ) -> Result<Option<Flow>> {
         let capturing = self.shared.is_capturing();
         let generation = self.shared.capture_generation();
-        let context = if self
-            .history
-            .as_ref()
-            .is_some_and(AudioHistory::client_vad_enabled)
-        {
-            capture_context(self.effective_lang.clone())
-        } else {
-            CommitContext::default()
-        };
+        // A paused wake listener still delivers PCM. Only query the OS when
+        // history will actually consume it, and never reuse a previous batch's
+        // app or Secure Input decision.
+        let mut context = None;
         // Callback fragments may be sub-millisecond. Bound work without limiting
         // throughput below normal small-buffer capture rates.
         for _ in 0..256 {
@@ -276,7 +325,22 @@ impl Engine {
                 continue;
             }
             if !observed {
-                if let Some(flow) = self.observe_capture(&chunk, &context, generation) {
+                let context = context.get_or_insert_with(|| {
+                    if self
+                        .history
+                        .as_ref()
+                        .is_some_and(AudioHistory::client_vad_enabled)
+                    {
+                        read_context(self.effective_lang.clone())
+                    } else {
+                        CommitContext::default()
+                    }
+                });
+                // A focus query can block while a hotkey ends this generation.
+                if !self.shared.is_capturing() || self.shared.capture_generation() != generation {
+                    break;
+                }
+                if let Some(flow) = self.observe_capture(&chunk, context, generation) {
                     return Ok(Some(flow));
                 }
             }

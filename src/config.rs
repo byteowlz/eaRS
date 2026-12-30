@@ -7,11 +7,10 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    pub storage: StorageConfig,
-    #[serde(default)]
-    pub model: ModelConfig,
     #[serde(default)]
     pub parakeet_rs: ParakeetRsConfig,
+    #[serde(default)]
+    pub parakeet_tdt: ParakeetTdtConfig,
     #[serde(default)]
     pub moonshine: MoonshineConfig,
     #[serde(default)]
@@ -29,20 +28,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub parakeet_ultra: ParakeetUltraConfig,
     #[serde(default)]
+    pub cohere_redux: CohereReduxConfig,
+    #[serde(default)]
+    pub voxtral: VoxtralConfig,
+    #[serde(default)]
     pub replacement: ReplacementConfig,
     #[serde(default)]
     pub transcripts: TranscriptHistoryConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StorageConfig {
-    pub model_dir: String,
-    pub ref_audio: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelConfig {
-    pub prime_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,15 +47,59 @@ pub struct ParakeetRsConfig {
     /// Default language prompt for multilingual Nemotron sessions.
     #[serde(default = "default_parakeet_rs_language")]
     pub language: String,
+    /// ONNX Runtime intra-op threads for the shared Nemotron sessions; 0 keeps
+    /// the engine default (4). Raises real-time capacity on many-core hosts.
+    #[serde(default)]
+    pub threads: usize,
 }
 
 fn default_parakeet_rs_language() -> String {
     "auto".to_string()
 }
 
+/// Parakeet-TDT 0.6B v3 utterance engine (`--engine parakeet-tdt`). The model
+/// detects the language itself; there is no language setting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParakeetTdtConfig {
+    /// Directory with encoder-model.onnx (+ .data, or the int8 variant),
+    /// decoder_joint-model.onnx and vocab.txt. None downloads the pinned
+    /// istupakov/parakeet-tdt-0.6b-v3-onnx export into the HF cache when
+    /// parakeet-tdt is the default engine; a set directory also loads it.
+    pub model_dir: Option<String>,
+    /// New audio between interim re-decodes of the current utterance; 0 disables.
+    pub interim_interval_ms: u64,
+    /// Independent model copies (utterances decoded at the same time).
+    pub instances: usize,
+    /// ONNX Runtime intra-op threads per copy; 0 keeps the default (4).
+    pub threads: usize,
+    /// Longest stretch decoded as one utterance before older words are committed.
+    pub max_utterance_secs: f64,
+    /// Engine-side silence endpoint for clients without server speech
+    /// boundaries; 0 relies on the server's boundary VAD alone.
+    pub endpoint_silence_ms: u64,
+    /// Already committed audio decoded before each utterance as context, so
+    /// short pauses do not cut the model's context (0 disables).
+    pub left_context_secs: f64,
+}
+
+impl Default for ParakeetTdtConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            interim_interval_ms: 1000,
+            instances: 1,
+            threads: 0,
+            max_utterance_secs: 20.0,
+            endpoint_silence_ms: 600,
+            left_context_secs: 4.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MoonshineConfig {
-    /// Local native Tiny Streaming ORT bundle. None uses the public German
+    /// Local native Tiny or Small Streaming ORT bundle. None uses the public German
     /// base, downloaded into HF_HOME/moonshine. Never upload local fine-tunes.
     #[serde(default)]
     pub model_dir: Option<String>,
@@ -91,6 +127,9 @@ pub struct ServerConfig {
     pub listener_tokens: Vec<String>,
     #[serde(default)]
     pub enable_listener_mode: bool,
+    /// Separate opt-in management listener; never changes inference authentication.
+    #[serde(default)]
+    pub management: crate::management::ManagementConfig,
 }
 
 /// Configuration for a single dictation server endpoint
@@ -258,6 +297,42 @@ pub struct ParakeetUltraConfig {
     pub temp_dir: Option<String>,
 }
 
+/// Local, opt-in Cohere Nano Redux worker. Empty command disables it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CohereReduxConfig {
+    /// Program and fixed arguments, executed without a shell.
+    pub command: Vec<String>,
+}
+
+/// Voxtral Realtime through the `ears-voxtral/1` sidecar (tools/voxtral-sidecar).
+/// Set `command` to let the server spawn and supervise it, or `endpoint` to
+/// connect to a running one. Both empty keeps the engine off. The sidecar
+/// never downloads a model unless its own args say so.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoxtralConfig {
+    pub command: Vec<String>,
+    pub args: Vec<String>,
+    pub endpoint: Option<String>,
+    pub token_env: Option<String>,
+    pub startup_timeout_s: u64,
+    pub finish_timeout_s: f64,
+}
+
+impl Default for VoxtralConfig {
+    fn default() -> Self {
+        Self {
+            command: Vec::new(),
+            args: Vec::new(),
+            endpoint: None,
+            token_env: None,
+            startup_timeout_s: 300,
+            finish_timeout_s: 8.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubsConfig {
     pub font: String,
@@ -314,14 +389,7 @@ impl Default for ParakeetRsConfig {
         Self {
             model_dir: None,
             language: default_parakeet_rs_language(),
-        }
-    }
-}
-
-impl Default for ModelConfig {
-    fn default() -> Self {
-        Self {
-            prime_languages: vec![],
+            threads: 0,
         }
     }
 }
@@ -347,6 +415,7 @@ impl Default for ServerConfig {
             host: "localhost".to_string(),
             listener_tokens: vec![],
             enable_listener_mode: false,
+            management: Default::default(),
         }
     }
 }
@@ -388,13 +457,11 @@ impl Default for SubsConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            storage: StorageConfig {
-                model_dir: "default".to_string(),
-                ref_audio: "~/.local/share/ears/ref_audio".to_string(),
-            },
-            model: ModelConfig::default(),
             parakeet_rs: ParakeetRsConfig::default(),
+            parakeet_tdt: ParakeetTdtConfig::default(),
             parakeet_ultra: ParakeetUltraConfig::default(),
+            cohere_redux: CohereReduxConfig::default(),
+            voxtral: VoxtralConfig::default(),
             moonshine: MoonshineConfig::default(),
             transcribe_cpp: TranscribeCppConfig::default(),
             server: ServerConfig::default(),
@@ -422,26 +489,29 @@ impl AppConfig {
             default_config.save()?;
             Ok(default_config)
         } else {
-            let contents = fs::read_to_string(&config_path)?;
-
-            let mut config: AppConfig = toml::from_str(&contents)
-                .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-
-            // Expand tilde paths
-            config.storage.model_dir = expand_tilde(&config.storage.model_dir)?;
-            config.storage.ref_audio = expand_tilde(&config.storage.ref_audio)?;
-            if let Some(model_dir) = config.moonshine.model_dir.as_mut() {
-                *model_dir = expand_tilde(model_dir)?;
-            }
-            if let Some(model_dir) = config.parakeet_rs.model_dir.as_mut() {
-                *model_dir = expand_tilde(model_dir)?;
-            }
-            if let Some(model_path) = config.transcribe_cpp.model_path.as_mut() {
-                *model_path = expand_tilde(model_path)?;
-            }
-
-            Ok(config)
+            Self::load_existing(&config_path)
         }
+    }
+
+    fn load_existing(config_path: &std::path::Path) -> Result<Self> {
+        let contents = fs::read_to_string(config_path)?;
+        let mut config = parse_with_legacy_warning(&contents, config_path)?;
+
+        // Expand tilde paths
+        if let Some(model_dir) = config.moonshine.model_dir.as_mut() {
+            *model_dir = expand_tilde(model_dir)?;
+        }
+        if let Some(model_dir) = config.parakeet_rs.model_dir.as_mut() {
+            *model_dir = expand_tilde(model_dir)?;
+        }
+        if let Some(model_dir) = config.parakeet_tdt.model_dir.as_mut() {
+            *model_dir = expand_tilde(model_dir)?;
+        }
+        if let Some(model_path) = config.transcribe_cpp.model_path.as_mut() {
+            *model_path = expand_tilde(model_path)?;
+        }
+
+        Ok(config)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -456,14 +526,40 @@ impl AppConfig {
         fs::write(config_path, contents)?;
         Ok(())
     }
+}
 
-    pub fn ref_audio_path(&self) -> PathBuf {
-        PathBuf::from(&self.storage.ref_audio)
-    }
+/// Top-level tables that only configured the removed Kyutai engine
+/// (`[storage]` model cache/reference audio, `[model].prime_languages`).
+/// Existing files keep loading; the tables are ignored, never a parse failure.
+const LEGACY_KYUTAI_TABLES: &[&str] = &["storage", "model"];
 
-    pub fn model_dir_path(&self) -> PathBuf {
-        PathBuf::from(&self.storage.model_dir)
+/// Legacy Kyutai-only tables present in a config file, in file order.
+pub fn legacy_kyutai_tables(contents: &str) -> Vec<&'static str> {
+    let Ok(table) = contents.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    LEGACY_KYUTAI_TABLES
+        .iter()
+        .copied()
+        .filter(|key| table.contains_key(*key))
+        .collect()
+}
+
+fn parse_with_legacy_warning(contents: &str, path: &std::path::Path) -> Result<AppConfig> {
+    let config: AppConfig =
+        toml::from_str(contents).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
+    let legacy = legacy_kyutai_tables(contents);
+    if !legacy.is_empty() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: {}: ignoring [{}] (only used by the removed Kyutai engine; safe to delete)",
+                path.display(),
+                legacy.join("], [")
+            );
+        });
     }
+    Ok(config)
 }
 
 fn get_config_path() -> Result<PathBuf> {
@@ -488,69 +584,6 @@ fn expand_tilde(path: &str) -> Result<String> {
     } else {
         Ok(path.to_string())
     }
-}
-
-pub async fn ensure_ref_audio(config: &AppConfig) -> Result<()> {
-    let ref_audio_dir = config.ref_audio_path();
-
-    // Create ref_audio directory if it doesn't exist
-    fs::create_dir_all(&ref_audio_dir)?;
-
-    // Only create custom model directory if it's not using the default
-    if config.storage.model_dir != "default" {
-        let model_dir = config.model_dir_path();
-        fs::create_dir_all(&model_dir)?;
-    }
-
-    let required_files = ["esp.mp3", "ger.mp3", "jap.mp3", "ita.mp3", "por.mp3"];
-    let repo_ref_audio_dir = PathBuf::from("ref_audio");
-
-    for file in &required_files {
-        let target_path = ref_audio_dir.join(file);
-        if target_path.exists() {
-            continue;
-        }
-
-        let source_path = repo_ref_audio_dir.join(file);
-        if source_path.exists() {
-            fs::copy(&source_path, &target_path)?;
-            eprintln!("Copied {} from source to {}", file, target_path.display());
-            continue;
-        }
-
-        // Fallback: write from embedded assets (no network)
-        let bytes: Option<&'static [u8]> = match *file {
-            "esp.mp3" => Some(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ref_audio/esp.mp3"
-            ))),
-            "ger.mp3" => Some(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ref_audio/ger.mp3"
-            ))),
-            "jap.mp3" => Some(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ref_audio/jap.mp3"
-            ))),
-            "ita.mp3" => Some(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ref_audio/ita.mp3"
-            ))),
-            "por.mp3" => Some(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/ref_audio/por.mp3"
-            ))),
-            _ => None,
-        };
-        if let Some(data) = bytes {
-            fs::write(&target_path, data)?;
-            eprintln!("Installed {} to {}", file, target_path.display());
-        } else {
-            eprintln!("Warning: missing embedded asset {}", file);
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -605,14 +638,7 @@ mod tests {
 
     #[test]
     fn parakeet_rs_config_defaults_to_auto_without_model() {
-        let config: AppConfig = toml::from_str(
-            r#"
-[storage]
-model_dir = "default"
-ref_audio = "~/.local/share/ears/ref_audio"
-"#,
-        )
-        .expect("minimal config should deserialize");
+        let config: AppConfig = toml::from_str("").expect("minimal config should deserialize");
         assert!(config.parakeet_rs.model_dir.is_none());
         assert_eq!(config.parakeet_rs.language, "auto");
     }
@@ -664,10 +690,6 @@ ref_audio = "~/.local/share/ears/ref_audio"
     #[test]
     fn audio_history_is_off_unless_configured() {
         let base = r#"
-[storage]
-model_dir = "default"
-ref_audio = "~/.local/share/ears/ref_audio"
-
 [dictation]
 enabled = false
 type_live_words = true
@@ -688,13 +710,27 @@ type_live_words = true
     }
 
     #[test]
+    fn parakeet_tdt_config_defaults_and_partial_section() {
+        let config: AppConfig = toml::from_str("").unwrap();
+        assert!(config.parakeet_tdt.model_dir.is_none());
+        assert_eq!(config.parakeet_tdt.interim_interval_ms, 1000);
+        assert_eq!(config.parakeet_tdt.instances, 1);
+        let config: AppConfig = toml::from_str(
+            "[parakeet_tdt]\nmodel_dir = \"/models/tdt\"\ninterim_interval_ms = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.parakeet_tdt.model_dir.as_deref(),
+            Some("/models/tdt")
+        );
+        assert_eq!(config.parakeet_tdt.interim_interval_ms, 0);
+        assert_eq!(config.parakeet_tdt.endpoint_silence_ms, 600);
+    }
+
+    #[test]
     fn parakeet_rs_config_deserializes_model_and_language() {
         let config: AppConfig = toml::from_str(
             r#"
-[storage]
-model_dir = "default"
-ref_audio = "~/.local/share/ears/ref_audio"
-
 [parakeet_rs]
 model_dir = "/models/nemotron"
 language = "de"
@@ -706,5 +742,62 @@ language = "de"
             Some("/models/nemotron")
         );
         assert_eq!(config.parakeet_rs.language, "de");
+        assert_eq!(config.parakeet_rs.threads, 0);
+    }
+
+    #[test]
+    fn parakeet_rs_config_deserializes_threads() {
+        let config: AppConfig = toml::from_str(
+            r#"
+[parakeet_rs]
+language = "auto"
+threads = 8
+"#,
+        )
+        .expect("parakeet-rs threads config should deserialize");
+        assert_eq!(config.parakeet_rs.threads, 8);
+    }
+
+    /// A config written for the Kyutai era (required `[storage]`, `[model]`
+    /// with `prime_languages`) must still load, with those tables ignored.
+    #[test]
+    fn legacy_kyutai_config_still_loads() {
+        let legacy = r#"
+[storage]
+model_dir = "default"
+ref_audio = "~/.local/share/ears/ref_audio"
+
+[model]
+prime_languages = ["de", "ja"]
+
+[server]
+websocket_port = 9123
+host = "localhost"
+
+[parakeet_rs]
+language = "de"
+"#;
+        let config = parse_with_legacy_warning(legacy, std::path::Path::new("config.toml"))
+            .expect("Kyutai-era config must keep loading");
+        assert_eq!(config.server.websocket_port, 9123);
+        assert_eq!(config.parakeet_rs.language, "de");
+        assert_eq!(legacy_kyutai_tables(legacy), vec!["storage", "model"]);
+        // Saving drops the dead tables instead of resurrecting them.
+        let saved = toml::to_string(&config).unwrap();
+        assert!(legacy_kyutai_tables(&saved).is_empty(), "{saved}");
+        assert!(legacy_kyutai_tables("[server]\nwebsocket_port = 1\n").is_empty());
+    }
+
+    #[test]
+    fn legacy_kyutai_config_file_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[storage]\nmodel_dir = \"default\"\nref_audio = \"~/x\"\n\n[model]\nprime_languages = [\"de\"]\n",
+        )
+        .unwrap();
+        let config = AppConfig::load_existing(&path).expect("legacy config file must load");
+        assert_eq!(config.server.websocket_port, 8765);
     }
 }

@@ -36,8 +36,8 @@ class Host implements MoonshineHost {
 	close() {
 		this.closed = true;
 	}
-	line(id: string, text: string, isComplete = false) {
-		const event = { line: { id, text, isComplete } };
+	line(id: string, text: string, isComplete = false, timing?: Partial<Parameters<NonNullable<Host["listener"]>["onLineStarted"]>[0]["line"]>) {
+		const event = { line: { id, text, isComplete, ...timing } };
 		if (isComplete) this.listener?.onLineCompleted(event);
 		else this.listener?.onLineTextChanged(event);
 	}
@@ -129,6 +129,7 @@ describe("local recognition lifecycle", () => {
 		const { host, recognizer, events } = fakeLocal();
 		await recognizer.prepare(local);
 		expect(host.loaded?.modelArch).toBe(2);
+		expect(host.loaded?.options).toBeUndefined();
 		expect(host.loaded?.source.files["encoder.ort"]).toContain(
 			"tiny-streaming-de/quantized_26_08_24/",
 		);
@@ -152,6 +153,7 @@ describe("local recognition lifecycle", () => {
 		const { host, recognizer } = fakeLocal();
 		await recognizer.prepare({ ...local, modelSize: "small" });
 		expect(host.loaded?.modelArch).toBe(4);
+		expect(host.loaded?.options).toBeUndefined();
 		expect(host.loaded?.source.files["encoder.ort"]).toContain(
 			"small-streaming-de/quantized_26_08_24/",
 		);
@@ -223,6 +225,83 @@ describe("local recognition lifecycle", () => {
 	});
 });
 
+describe("capture time v1", () => {
+	const block = new Float32Array(4800);
+	const span = (startMs: number) => ({ version: 1 as const, startMs, endMs: startMs + 100 });
+
+	test("Moonshine line and word bounds survive resampling and do not duplicate on repeated completion", async () => {
+		const { host, recognizer, events } = fakeLocal();
+		await recognizer.prepare(local);
+		recognizer.feed(block, span(5000));
+		recognizer.feed(block, span(5100));
+		const timing = { startTime: 0.05, duration: 0.075, words: [{ text: "hello", start: 0.0625, end: 0.1125 }] };
+		host.line("local", "hello", false, timing);
+		host.line("local", "hello", true, timing);
+		host.line("local", "hello", true, timing);
+		expect(events.filter((event) => event.type === "word")).toEqual([
+			{ type: "word", id: "1:local:word:0", text: "hello", capture: { version: 1, startMs: 5062.5, endMs: 5112.5, granularity: "word" } },
+		]);
+		for (const event of events) {
+			if (event.type === "completed" || event.type === "preview")
+				expect(event.capture).toEqual({ version: 1, startMs: 5050, endMs: 5125, granularity: "line" });
+		}
+		recognizer.cancel();
+	});
+
+	test("late local callback cannot borrow a new preparation's clock", async () => {
+		const { host, recognizer, events } = fakeLocal();
+		await recognizer.prepare(local);
+		recognizer.feed(block, span(5000));
+		const old = host.listener;
+		await recognizer.prepare(local);
+		recognizer.feed(block, span(8000));
+		old?.onLineCompleted({ line: { id: "old", text: "delayed", isComplete: true, startTime: 0, duration: 0.05 } });
+		host.line("current", "new", true, { startTime: 0, duration: 0.05 });
+		expect(completed(events).map((event) => [event.text, event.capture?.startMs])).toEqual([["new", 8000]]);
+		recognizer.cancel();
+	});
+
+	test("eaRS maps each committed word; a revisable interim and its completion do not inherit word time", async () => {
+		const { socket, recognizer, events } = fakeRemote();
+		const ready = recognizer.prepare(remote);
+		socket.open();
+		socket.message({ type: "status", lang: "de" });
+		await ready;
+		recognizer.feed(block, span(2000));
+		socket.message({ type: "word", word: "hello", start_time: 0.025, end_time: 0.075 });
+		socket.message({ type: "interim", text: "hello again" });
+		socket.message({ type: "speech", active: false });
+		expect(events.filter((event) => event.type === "word")).toEqual([
+			{ type: "word", id: "1:word:0:1", text: "hello", capture: { version: 1, startMs: 2025, endMs: 2075, granularity: "word" } },
+		]);
+		const preview = events.filter((event) => event.type === "preview");
+		expect(preview[0]?.capture?.startMs).toBe(2025);
+		expect(preview[1]?.capture).toBeUndefined();
+		expect(completed(events)[0]?.capture).toBeUndefined();
+		recognizer.cancel();
+	});
+
+	test("missing, partial, future and discontinuous eaRS intervals never gain stop evidence", async () => {
+		const { socket, recognizer, events } = fakeRemote();
+		const ready = recognizer.prepare(remote);
+		socket.open();
+		socket.message({ type: "status", lang: "de" });
+		await ready;
+		recognizer.feed(block, span(1000));
+		recognizer.feed(block); // source span not provided
+		recognizer.feed(block, span(1300)); // an omitted capture interval
+		recognizer.feed(block, span(1600)); // no PCM between 1400 and 1600 ms
+		for (const [start_time, end_time] of [[0.08, 0.21], [0.29, 0.32], [0.3, null], [0.38, 0.41], [-1, 0.1], [0.35, 0.34]]) {
+			socket.message({ type: "word", word: "unproven", start_time, end_time });
+		}
+		socket.message({ type: "word", word: "fresh", start_time: 0.32, end_time: 0.35 });
+		const words = events.filter((event) => event.type === "word");
+		expect(words.map((event) => event.text)).toEqual(["fresh"]);
+		expect(words[0]?.capture).toEqual({ version: 1, startMs: 1620, endMs: 1650, granularity: "word" });
+		recognizer.cancel();
+	});
+});
+
 describe("explicit eaRS adapter", () => {
 	test("confirms language, requests PCM and boundaries, resamples at 24kHz", async () => {
 		const { socket, recognizer } = fakeRemote();
@@ -274,6 +353,25 @@ describe("explicit eaRS adapter", () => {
 		socket.message({ type: "final", text: "hello", words: [] });
 		await finish;
 		expect(completed(events).map((event) => event.text)).toEqual(["hello"]);
+	});
+	test("accepts Spanish for eaRS and confirms the server language", async () => {
+		const { socket, recognizer } = fakeRemote();
+		const prepare = recognizer.prepare({ ...remote, language: "es" });
+		socket.open();
+		const setlanguage = socket.sent
+			.filter((data) => typeof data === "string")
+			.map((data) => JSON.parse(data as string))
+			.find((command) => command.type === "setlanguage");
+		expect(setlanguage).toEqual({ type: "setlanguage", lang: "es" });
+		socket.message({ type: "languagechanged", lang: "es-ES" });
+		await prepare;
+		recognizer.cancel();
+	});
+	test("rejects Spanish for Moonshine, which has no Spanish model", async () => {
+		const { recognizer } = fakeLocal();
+		await expect(
+			recognizer.prepare({ ...local, language: "es" } as never),
+		).rejects.toThrow("Unsupported recognition provider or language");
 	});
 	test("fails closed on unsupported language and late messages after cancel", async () => {
 		const { socket, recognizer, events } = fakeRemote();

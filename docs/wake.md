@@ -32,15 +32,48 @@ ears wake remove hey_jupp
   11.4 ms per 80 ms of audio, a shared front end plus ~0.3 ms per head). False triggers are:
   every active head adds its own, so `list` and `bind` warn above 8 active heads. Bind only
   what you use.
-- Changes apply when dictation restarts; `waqy` must be on PATH.
+- Changes apply when dictation restarts. Builds with the `wake-native` feature (default
+  builds and the desktop app) run the installed heads in-process; others need `waqy` on PATH.
+
+## Share a private selection with other clients
+
+Start from a trusted local waqy release directory. Use a new output directory
+under an existing private parent. For example, with a release containing these IDs:
+
+```sh
+just wake-pack "$source" "$out" hey_oqto oqto --stop halt-stop
+ears wake catalog --catalog "$out/catalog.json" --json
+ears wake install --catalog "$out/catalog.json" hey_oqto oqto halt-stop
+ears wake list --json
+```
+
+The packer checks each selected file against the input manifest, keeps the
+shared front end, and prints `catalog`, `starts` and (if requested) `stops` paths.
+The two immutable release directories share one catalog. Pass only `starts` to
+start-only clients such as Oqto (`[voice].wake_release`); stop phrases must not
+appear as ways to start listening. Select the IDs explicitly: a model's `kind`
+does not determine the action. The application still controls opt-in and playback
+muting. `install` alone does not bind or enable anything. To use the local catalog
+by default set `[dictation.wake].catalog` to its absolute `catalog.json` path.
+
+The speech WebSocket does not deliver wake models. A separate client needs a
+verified release and a local detector. Keep private packs outside repositories,
+public assets and unauthorised servers. Successful packaging is not an accuracy
+or redistribution review. Run `just test-wake-pack` for the offline fixture tests.
 
 ## How it works
 
 - eaRS remains the only microphone owner. While dictation is **paused**, the captured
-  24 kHz audio is resampled to 16 kHz and streamed to a detector process. While
+  24 kHz audio is resampled to 16 kHz and given to the detector. While
   dictation is capturing, audio goes to the detector only if some phrase is bound to
   `stop_dictation`; the detector is reset when capture pauses.
-- The detector is any command speaking `wake-stream/1`:
+- A `waqy listen --manifest <dir>` command runs **in-process** through the waqy library when
+  eaRS is built with `wake-native` (the default and the desktop app), so app bundles need no
+  `waqy` on PATH. Supported options: `--threshold`, `--report-above`, `--threads`,
+  `--silence-gate-dbfs`, `--dither`, `--backend native`; any other option, any other
+  program, or `backend = "process"` in `[dictation.wake]` spawns the command instead.
+  Detections, near misses, reset and the playback gate behave the same either way.
+- A spawned detector is any command speaking `wake-stream/1`:
   - stdin: binary frames `kind: u8`, `len: u32 LE`, payload. `A` = 16 kHz mono s16le
     audio, `P` = playback gate (1 byte), `R` = reset, `Q` = quit.
   - stdout: JSON lines. First `{"type":"ready","protocol":"wake-stream/1","sample_rate":16000,"phrases":[...]}`,
@@ -78,6 +111,11 @@ the server first, so "Hey Oqto, schreib bitte ..." keeps its first words. That a
 contains the wake phrase, so up to three leading words found in `strip_words` are dropped
 once (as typed text and at the utterance boundary). A hotkey start sends no pre-roll and
 strips nothing. An utterance that is only the wake phrase types nothing.
+
+For partial/fused ASR wake spellings, measure the actual phrase endpoint rather than
+blindly deleting prefixes or muting a fixed post-detection interval. Optional clock
+links in existing logs/history support this without enabling new recording or
+changing ASR input; see `docs/wake-timing.md`.
 
 ## Stop phrases
 

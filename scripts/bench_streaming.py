@@ -2,8 +2,8 @@
 """
 eaRS Streaming ASR Benchmark Tool
 
-Streams audio files to eaRS server via WebSocket, comparing Kyutai vs Nemotron
-transcription quality in real-time. Measures:
+Streams audio files to eaRS server via WebSocket, comparing two engines (Nemotron vs Moonshine)
+by transcription quality in real-time. Measures:
 - Word Error Rate (WER) with jiwer
 - Word duplication count
 - Latency (time to first word, time to final)
@@ -11,7 +11,7 @@ transcription quality in real-time. Measures:
 
 Usage:
     python3 bench_streaming.py --audio audio.wav --reference "ground truth text"
-    python3 bench_streaming.py --audio audio.wav --kyutai-only
+    python3 bench_streaming.py --audio audio.wav --engine moonshine
     python3 bench_streaming.py --audio audio.wav --engine parakeet-rs
     python3 bench_streaming.py --audio audio.wav --both  # default
 """
@@ -279,28 +279,25 @@ def print_result(result: StreamResult, reference: Optional[str], audio_duration:
     print()
 
 
-def compare_results(kyutai: StreamResult, parakeet: StreamResult, reference: Optional[str]):
-    """Print side-by-side comparison."""
+def compare_results(a_name: str, a: StreamResult, b_name: str, b: StreamResult, reference: Optional[str]):
+    """Print side-by-side comparison of two engines."""
     print(f"\n{'='*60}")
-    print(f"  COMPARISON: KYUTAI vs PARAKEET")
+    print(f"  COMPARISON: {a_name.upper()} vs {b_name.upper()}")
     print(f"{'='*60}")
 
     if reference:
-        k_wer = wer(reference, kyutai.final_text) * 100 if kyutai.final_text else 999
-        p_wer = wer(reference, parakeet.final_text) * 100 if parakeet.final_text else 999
-        k_cer = cer(reference, kyutai.final_text) * 100 if kyutai.final_text else 999
-        p_cer = cer(reference, parakeet.final_text) * 100 if parakeet.final_text else 999
-        print(f"  {'Metric':<25} {'Kyutai':>10} {'Nemotron':>10} {'Delta':>10}")
-        print(f"  {'-'*55}")
-        print(f"  {'WER (%)':<25} {k_wer:>10.1f} {p_wer:>10.1f} {p_wer-k_wer:>+10.1f}")
-        print(f"  {'CER (%)':<25} {k_cer:>10.1f} {p_cer:>10.1f} {p_cer-k_cer:>+10.1f}")
+        a_wer = wer(reference, a.final_text) * 100 if a.final_text else 999
+        b_wer = wer(reference, b.final_text) * 100 if b.final_text else 999
+        a_cer = cer(reference, a.final_text) * 100 if a.final_text else 999
+        b_cer = cer(reference, b.final_text) * 100 if b.final_text else 999
+        print(f"  {'Metric':<25} {a_name:>12} {b_name:>12} {'Delta':>10}")
+        print(f"  {'-'*59}")
+        print(f"  {'WER (%)':<25} {a_wer:>12.1f} {b_wer:>12.1f} {b_wer-a_wer:>+10.1f}")
+        print(f"  {'CER (%)':<25} {a_cer:>12.1f} {b_cer:>12.1f} {b_cer-a_cer:>+10.1f}")
 
-    print(f"  {'Duplicated words':<25} {kyutai.duplication_count:>10} {parakeet.duplication_count:>10} {parakeet.duplication_count-kyutai.duplication_count:>+10}")
-
-    k_rtf = kyutai.final_latency / (kyutai.stream_end - kyutai.stream_start) if (kyutai.stream_end - kyutai.stream_start) > 0 else 0
-    p_rtf = parakeet.final_latency / (parakeet.stream_end - parakeet.stream_start) if (parakeet.stream_end - parakeet.stream_start) > 0 else 0
-    print(f"  {'Final latency (ms)':<25} {kyutai.final_latency*1000:>10.0f} {parakeet.final_latency*1000:>10.0f}")
-    print(f"  {'First word (ms)':<25} {kyutai.first_word_latency*1000:>10.0f} {parakeet.first_word_latency*1000:>10.0f}")
+    print(f"  {'Duplicated words':<25} {a.duplication_count:>12} {b.duplication_count:>12} {b.duplication_count-a.duplication_count:>+10}")
+    print(f"  {'Final latency (ms)':<25} {a.final_latency*1000:>12.0f} {b.final_latency*1000:>12.0f}")
+    print(f"  {'First word (ms)':<25} {a.first_word_latency*1000:>12.0f} {b.first_word_latency*1000:>12.0f}")
     print()
 
 
@@ -311,7 +308,7 @@ async def main():
     parser.add_argument("--ws", default="ws://[::1]:8765", help="eaRS WebSocket URL")
     parser.add_argument(
         "--engine",
-        choices=["both", "kyutai", "parakeet-rs", "sherpa"],
+        choices=["both", "parakeet-rs", "moonshine", "sherpa"],
         default="both",
     )
     parser.add_argument("--language", default=None, help="Language code (de, en, fr, etc.)")
@@ -342,17 +339,12 @@ async def main():
 
     results = {}
 
-    if args.engine in ("both", "kyutai"):
-        print(f"\nStreaming to KYUTAI...")
-        r = await stream_to_engine(audio, sr, "kyutai", args.ws, args.chunk_ms, args.language)
-        results["kyutai"] = r
-        print_result(r, reference, duration)
-
-    if args.engine in ("both", "parakeet-rs"):
-        print(f"\nStreaming to PARAKEET...")
-        r = await stream_to_engine(audio, sr, "parakeet-rs", args.ws, args.chunk_ms, args.language)
-        results["parakeet-rs"] = r
-        print_result(r, reference, duration)
+    for engine in ("parakeet-rs", "moonshine"):
+        if args.engine in ("both", engine):
+            print(f"\nStreaming to {engine.upper()}...")
+            r = await stream_to_engine(audio, sr, engine, args.ws, args.chunk_ms, args.language)
+            results[engine] = r
+            print_result(r, reference, duration)
 
     # Parse --switch-at args
     switches: List[Tuple[float, str]] = []
@@ -372,8 +364,8 @@ async def main():
         results["sherpa"] = r
         print_result(r, reference, duration)
 
-    if "kyutai" in results and "parakeet-rs" in results:
-        compare_results(results["kyutai"], results["parakeet-rs"], reference)
+    if "parakeet-rs" in results and "moonshine" in results:
+        compare_results("parakeet-rs", results["parakeet-rs"], "moonshine", results["moonshine"], reference)
 
 
 if __name__ == "__main__":
