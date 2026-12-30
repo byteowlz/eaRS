@@ -4,6 +4,16 @@ import { ASSETS } from "../scripts/tinyasr-assets.js";
 import { TINYASR_LANGUAGES } from "../src/index";
 
 const pcm = n => new Float32Array(n).fill(0.1);
+function joined(chunks) {
+	const audio = new Float32Array(chunks.reduce((n, chunk) => n + chunk.length, 0));
+	let offset = 0;
+	for (const chunk of chunks) {
+		audio.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return audio;
+}
+
 const result = type => ({ type, words: [
 	{ text: "OK", start: 0, end: 0.015, join: false },
 	{ text: ".", start: 0.015, end: 0.02, join: true },
@@ -50,6 +60,33 @@ test("fixed modes select the right shared pack, avoid LID and reuse sessions acr
 	}
 });
 
+test("live routing emits a preview before decoding the rest of the buffered opening", async () => {
+	const f = await fixture("auto", [{index: 0, score: 0.99}]);
+	const decode = f.stream.engine.decode;
+	const seen = [];
+	f.stream.engine.decode = chunk => {
+		if (chunk) seen.push(f.events.at(-1)?.type);
+		return decode(chunk);
+	};
+	await f.stream.push(pcm(25600));
+	expect(seen.slice(0, 2)).toEqual(["language", "preview"]);
+	expect(f.audio[0].map(chunk => chunk.length)).toEqual(Array(20).fill(1280));
+	expect(f.events.some(e => e.type === "completed")).toBe(false);
+	await f.stream.closeTurn();
+	const preview = f.events.find(e => e.type === "preview");
+	expect(f.events.filter(e => e.type === "completed").map(e => e.id)).toEqual([preview.id]);
+});
+
+test("routing only at close decodes the short turn in one call including the tail", async () => {
+	const f = await fixture("auto", [{index: 1, score: 0.64}]);
+	const source = pcm(8193);
+	await f.stream.push(source);
+	expect(f.starts).toHaveLength(0);
+	await f.stream.closeTurn();
+	expect(f.audio).toEqual([[source]]);
+	expect(f.events.filter(e => e.type === "completed")).toHaveLength(1);
+});
+
 test("detection buffers and replays the prefix and fractional VAD tail exactly once", async () => {
 	const f = await fixture("auto", [{index: 0, score: 0.66}, {index: 1, score: 0.99}]);
 	expect(f.loads).toEqual([0, 1]);
@@ -58,7 +95,7 @@ test("detection buffers and replays the prefix and fractional VAD tail exactly o
 	await f.stream.closeTurn();
 	expect(f.masks).toEqual([3,3]);
 	expect(f.starts).toEqual([1]);
-	expect(Float32Array.from(f.audio[0].flatMap(a => [...a]))).toEqual(source);
+	expect(joined(f.audio[0])).toEqual(source);
 	expect(f.events.filter(e => e.type === "language")).toEqual([{type: "language", language: "en", score: 0.99}]);
 });
 
@@ -132,7 +169,7 @@ test("pre-roll trimming keeps the detector aligned to the original VAD grid", as
 	expect(f.events.find(e => e.type === "completed").interval.start).toBe((145 * 512 - samples) / 16000);
 });
 
-test("a weak opening survives eight seconds and is replayed whole after later agreement", async () => {
+test("a weak opening survives eight seconds and replays in full after later agreement", async () => {
 	const f = await fixture();
 	let calls = 0;
 	f.stream.engine.detect = x => {
@@ -145,7 +182,7 @@ test("a weak opening survives eight seconds and is replayed whole after later ag
 	await f.stream.push(pcm(2 * 16000));
 	await f.stream.closeTurn();
 	expect(f.starts).toEqual([1]);
-	expect(f.audio[0][0].length).toBe(160000);
+	expect(joined(f.audio[0])).toEqual(pcm(160000));
 	expect(calls).toBeLessThan(20);
 });
 
@@ -163,7 +200,7 @@ test("filtered retry requires the same language and never changes model input", 
 		await f.stream.closeTurn();
 		expect(retries).toBe(1);
 		if (retryIndex === 1) {
-			expect(f.audio[0][0]).toEqual(audio);
+			expect(joined(f.audio[0])).toEqual(audio);
 			expect(f.starts).toEqual([1]);
 		} else {
 			expect(f.starts).toEqual([]);

@@ -111,6 +111,7 @@ class Engine {
 // A new session is required for a language change. Keep the undecided prefix
 // for replay exactly once, with its own start on the continuous capture clock.
 const FIRST = 1.6 * RATE, STEP = 0.4 * RATE, RETRY = 8 * RATE;
+const REPLAY_BLOCK = 1280; // 80 ms at 16 kHz, matching the SDK input blocks.
 // TinyLID accepts 30 seconds. Leave space for an incomplete frame. A weak
 // opening must not cut off the first eight seconds of a longer sentence.
 const LIMIT = 29.6 * RATE, PRE_ROLL = 13 * FRAME;
@@ -200,7 +201,11 @@ export class TinyAsrStream {
 		await this.engine.start(index);
 		this.active = true;
 		this.emit({ type: "language", language: LANGUAGES[index], score });
-		this.decode(audio);
+		// A synchronous decoder call holds all its previews until it returns.
+		// Stream the opening in short blocks unless the turn has already ended.
+		if (final) return this.decode(audio);
+		for (let i = 0; i < audio.length; i += REPLAY_BLOCK)
+			this.decode(audio.subarray(i, i + REPLAY_BLOCK));
 	}
 
 	async frameIn(frame) {

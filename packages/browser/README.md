@@ -117,6 +117,12 @@ speech returns a null language at the boundary or after 29.6 seconds. Silence
 alone produces no transcript. Keep the candidate list narrow and offer an
 explicit language for ambiguous, very short or noisy speech.
 
+After a live language decision, the worker decodes the buffered opening in
+80 ms blocks. This lets it emit previews while it catches up with incoming
+speech. Several revisions can arrive close together. Replace the preview for
+each line ID and use only completed text for the final transcript. A decision
+made at the end of a turn still processes the opening in one pass.
+
 The worker processes ordered audio and boundary requests. More than 30 seconds
 of queued audio, a worker timeout or an asset failure ends recognition with an
 error. There is no remote fallback. Cancel discards queued audio and terminates
