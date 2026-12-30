@@ -13,9 +13,10 @@ keeps one worker per preparation. It streams provisional and committed words fro
 the live Session API. Fixed mode loads just one pack and Silero. Automatic mode
 starts with TinyLID and Silero. It selects among configured languages and checks
 the required pack before replaying the opening audio once. Model files stay
-in the worker until finish, cancellation or failure. Staging all three packs
-allows eight languages. The two-pack German and English configuration also
-covers French, Russian and Ukrainian when enabled.
+in the worker until finish, cancellation or failure. The original three packs cover eight languages. Stage
+more packs with the matching SDK, WASM and worker for up to 94 output codes
+across 74 spoken classes. Choose a single writing system per class when
+enabling automatic selection. The SDK defaults to German and English.
 
 ## Automatic German and English with Moonshine
 

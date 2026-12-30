@@ -23,8 +23,8 @@ unsubscribe();
 
 `prepare` starts one recognition session. Local Moonshine supports English,
 German and optional automatic selection between them. Local TinyASR supports
-eight languages with optional selection per utterance. The remote eaRS provider
-accepts explicit English, German and Spanish (`"es"`).
+94 output codes with optional spoken-language selection per utterance. The
+remote eaRS provider accepts explicit English, German and Spanish (`"es"`).
 `feed` accepts finite normalized mono Float32 PCM at the declared 8–96 kHz rate.
 `finish` drains once; `cancel` drops provisional text and fences late results.
 Changing the provider or configured mode requires a new preparation. Failures require an
@@ -86,7 +86,7 @@ await recognizer.finish();
 ```
 
 With `"auto"`, omitting `languages` enables German and English. Choose at least
-two distinct languages from `TINYASR_LANGUAGES`. Each turn uses a single
+two distinct spoken languages from the packs you stage. Each turn uses a single
 language. Call `endUtterance()` at a push-to-talk boundary to switch languages
 without reloading the worker. Automatic mode also ends a turn after about
 1.6 seconds of quiet following speech. Fixed mode relies on the recognizer's
@@ -98,13 +98,37 @@ own sentence boundaries. A preview with empty text clears its draft.
 | English `en`, Russian `ru`, Ukrainian `uk` | `en-ru-uk.tzf.gz` | 33.40 MB |
 | Spanish `es`, Italian `it`, Portuguese `pt` | `en-es-it-pt.tzf.gz` | 32.20 MB |
 
-English always selects `en-ru-uk`, even when the Spanish pack is resident.
+The table covers the original eight languages. Existing clients can keep
+using those packs. Additional languages require a matching new SDK, worker,
+manifest and WASM. The SDK exports three catalog views.
+
+- `TINYASR_LANGUAGES` includes every exact output code accepted in fixed mode.
+- `TINYASR_AUTO_LANGUAGES` lists one writing choice per spoken class. Select
+  only the entries you need. When updating a client that passed the entire
+  `TINYASR_LANGUAGES` array to auto mode, use an explicit list of staged
+  choices instead. To prefer Traditional Chinese, use
+  `languages: ["de", "en", "zh-Hant"]`. Listing both `zh-Hans` and `zh-Hant`
+  is rejected. The same rule applies to choices such as `sr` and `sr_latn`.
+- `TINYASR_PACKS[code]` gives the canonical pack name without `.tzf.gz`.
+  English always selects `en-ru-uk`, even when the Spanish pack is resident.
+  Bengali and Persian use `bn` and `fa`. The alternative `en-fa` archive
+  provides no unique output codes and is unnecessary for these routes.
+
+The [pinned model card](https://huggingface.co/TelegramMessenger/TinyASR/blob/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/README.md)
+advertises 75 languages and script variants. The 38 archives contain 94
+distinct outputs across 73 base tags. TinyLID distinguishes 74 corresponding
+spoken classes. It distinguishes Kurmanji and Sorani but uses one class for
+both Norwegian writing systems. It cannot choose a script or Arabic dialect
+from this audio. Its score depends on the enabled list. Related languages
+outside the list can contribute to the score of an enabled language.
+
 Automatic mode initially loads only the runtime, TinyLID and Silero. Using
 German and English costs about 73.2 MB total, or 105.4 MB after all three
 packs have been used. These are decimal transfer sizes excluding the SDK
-bundle. Resident memory can be higher. A first-use download can delay the
-first preview. Use a versioned directory and cache all files needed offline
-before disconnecting. Requests for pack filenames reveal the selected group
+bundle. The worker keeps at most three recently used packs. Returning to an
+evicted pack reloads it. A first-use download can delay the first preview.
+Use a versioned directory and cache all files needed offline before
+disconnecting. Requests for pack filenames reveal the selected group
 to the static host. Audio stays in the worker and the calling application.
 
 TinyLID first checks the buffered opening after about 1.6 seconds with speech
@@ -130,15 +154,16 @@ the worker, including a pending pack fetch. Retry with a new preparation.
 
 ### Build and stage the TinyASR worker
 
-From this package directory, use Node 22+, an edition 2024 Rust compiler with
+From this package directory, use Node 22.12+, an edition 2024 Rust compiler with
 the `wasm32-unknown-unknown` target, and [the pinned TinyASR source](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84).
-Only its `src/` and `LICENSE` are required. The build checks both before
+The eaRS repository includes it in `../../vendor/tinyasr`. Only its
+`src/` and `LICENSE` are required. The build checks both before
 compiling offline. Download the [pinned Apache 2.0 model files](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models)
 and the [Silero VAD 6.2.0 wheel](https://pypi.org/project/silero-vad/6.2.0/).
 Do not substitute the VAD packaged on the model hub. Prepare a local asset
 directory outside the source tree with the following files.
 
-- Keep each selected `.tzf.gz` pack compressed, with the exact filenames above.
+- Keep selected `.tzf.gz` files compressed with their exact [catalog](scripts/tinyasr-catalog.json) names, or use `--download` for missing packs.
 - Unpack `tinylid.bin.gz` to `tinylid.bin` and extract `silero_vad/data/silero_vad.onnx` from the wheel as `silero_vad.onnx`.
 - Copy the pinned TinyASR `LICENSE` to `TINYASR-LICENSE.txt` and the wheel's MIT license to `SILERO-LICENSE.txt`.
 
@@ -149,12 +174,32 @@ node scripts/stage-tinyasr.mjs --assets /path/to/assets --wasm /tmp/tinyasr.wasm
   --out public/speech/tinyasr-v1 --packs fr-de,en-ru-uk,en-es-it-pt
 ```
 
-The optional ABI check exercises all three packs with `--assets`. Omit that
-argument to check just the module. For a smaller deployment pass
-`--packs fr-de,en-ru-uk` to the staging command and enable only languages
-served by those packs. The destination must be new or empty. The exported
+For a smaller deployment pass `--packs fr-de,en-ru-uk`. Alternatively,
+select packs by output code. The following example explicitly downloads
+missing German, English, Japanese and Chinese packs into the input directory
+before staging. The detector files and license notices must already be present.
+
+```sh
+node scripts/stage-tinyasr.mjs --assets /path/to/assets --wasm /tmp/tinyasr.wasm \
+  --out public/speech/tinyasr-v2 --languages de,en,ja,zh-Hant --download
+node scripts/check-tinyasr.mjs --wasm /tmp/tinyasr.wasm --assets /path/to/assets \
+  --packs fr-de,en-ru-uk,ja,zh
+```
+
+Staging runs offline unless you opt in to downloads. It checks each archive's
+byte length and pinned SHA-256 from the model revision before unpacking.
+It bounds the unpacked size and records the raw digest in the deployed
+`tinyasr-assets.js`. Serve that generated file alongside the worker.
+A damaged local file causes an error. Existing input files remain untouched.
+The output directory must be new or empty. The exported
 `stageTinyASR({ assets, wasm, out, packs })` from
-`@byteowlz/ears-browser/stage-tinyasr` accepts an array of pack names.
+`@byteowlz/ears-browser/stage-tinyasr` accepts an array of pack names or
+`languages` instead. Set `download: true` and await the call for network access.
+
+The optional ABI check tests the three original packs with `--assets` by
+default. Supply `--packs` to test any selected subset, or omit `--assets`
+to check only the module. After changing the catalog, regenerate the SDK
+constants with `node scripts/generate-tinyasr.mjs` and rebuild WASM.
 
 Serve the staged directory and license notices on the application's own origin
 over HTTPS or localhost. Serve `.js` as JavaScript and `.wasm` as

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 #[cfg(any(
+    feature = "tinyasr",
     feature = "moonshine",
     feature = "parakeet-rs",
     feature = "parakeet-tdt",
@@ -22,6 +23,8 @@ use super::SessionSink;
 /// `ears server` refuses to start (see [`EngineKind::default_engine`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EngineKind {
+    #[cfg(feature = "tinyasr")]
+    TinyAsr,
     #[cfg(feature = "moonshine")]
     Moonshine,
     #[cfg(feature = "parakeet-rs")]
@@ -49,6 +52,7 @@ pub enum EngineKind {
 /// compiles. Clients (which carry no engines) validate `--engine` against it;
 /// the server still rejects names it has not loaded.
 pub const ENGINE_NAMES: &[&str] = &[
+    "tinyasr",
     "parakeet-rs",
     "parakeet-tdt",
     "moonshine",
@@ -62,6 +66,8 @@ pub const ENGINE_NAMES: &[&str] = &[
 impl EngineKind {
     /// Every engine compiled into this build, in CLI listing order.
     pub const ALL: &'static [EngineKind] = &[
+        #[cfg(feature = "tinyasr")]
+        EngineKind::TinyAsr,
         #[cfg(feature = "parakeet-rs")]
         EngineKind::ParakeetRs,
         #[cfg(feature = "parakeet-tdt")]
@@ -84,13 +90,17 @@ impl EngineKind {
         EngineKind::TestSecondary,
     ];
 
-    /// Default server engine: multilingual Nemotron (parakeet-rs) when this
-    /// build includes it, otherwise Moonshine, otherwise none.
-    #[cfg(feature = "parakeet-rs")]
+    /// Prefer the lightweight local engine on a fresh server.
+    #[cfg(feature = "tinyasr")]
+    pub const DEFAULT: Option<EngineKind> = Some(EngineKind::TinyAsr);
+    #[cfg(all(not(feature = "tinyasr"), feature = "parakeet-rs"))]
     pub const DEFAULT: Option<EngineKind> = Some(EngineKind::ParakeetRs);
-    #[cfg(all(not(feature = "parakeet-rs"), feature = "moonshine"))]
+    #[cfg(all(
+        not(any(feature = "tinyasr", feature = "parakeet-rs")),
+        feature = "moonshine"
+    ))]
     pub const DEFAULT: Option<EngineKind> = Some(EngineKind::Moonshine);
-    #[cfg(not(any(feature = "parakeet-rs", feature = "moonshine")))]
+    #[cfg(not(any(feature = "tinyasr", feature = "parakeet-rs", feature = "moonshine")))]
     pub const DEFAULT: Option<EngineKind> = None;
 
     /// Resolve the engine a server starts with: the explicit choice, else
@@ -103,8 +113,44 @@ impl EngineKind {
         }
     }
 
+    /// Existing Nemotron-specific settings used to select the only default
+    /// engine. Respect those unless the user selects an engine or configures TinyASR.
+    #[cfg(all(feature = "tinyasr", feature = "parakeet-rs"))]
+    pub fn local_default(
+        self,
+        requested: Option<Self>,
+        tinyasr: &crate::config::TinyAsrConfig,
+        nemotron: &crate::config::ParakeetRsConfig,
+        nemotron_flags: bool,
+    ) -> Self {
+        if requested.is_none()
+            && !tinyasr.is_configured()
+            && (nemotron_flags
+                || nemotron.model_dir.is_some()
+                || nemotron.language != "auto"
+                || nemotron.threads != 0)
+        {
+            Self::ParakeetRs
+        } else {
+            self
+        }
+    }
+
+    /// Avoid re-running language detection at short pauses within a sentence.
+    pub fn boundary_hangover_ms(&self, explicit: Option<usize>) -> usize {
+        explicit.unwrap_or_else(|| {
+            #[cfg(feature = "tinyasr")]
+            if *self == Self::TinyAsr {
+                return 1600;
+            }
+            300
+        })
+    }
+
     pub fn as_str(&self) -> &'static str {
         match *self {
+            #[cfg(feature = "tinyasr")]
+            EngineKind::TinyAsr => "tinyasr",
             #[cfg(feature = "moonshine")]
             EngineKind::Moonshine => "moonshine",
             #[cfg(feature = "parakeet-rs")]
@@ -130,6 +176,8 @@ impl EngineKind {
 
     pub fn from_str(value: &str) -> Option<Self> {
         match value.to_lowercase().as_str() {
+            #[cfg(feature = "tinyasr")]
+            "tinyasr" => Some(EngineKind::TinyAsr),
             #[cfg(feature = "moonshine")]
             "moonshine" => Some(EngineKind::Moonshine),
             #[cfg(feature = "parakeet-rs")]
@@ -158,7 +206,7 @@ impl EngineKind {
 fn no_default_engine_message(compiled: &[EngineKind]) -> String {
     if compiled.is_empty() {
         return "this build has no ASR engine; rebuild eaRS with an engine feature \
-                (e.g. `--features parakeet-rs` or `--features moonshine`) to run a server"
+                (e.g. `--features tinyasr` or `--features moonshine`) to run a server"
             .to_string();
     }
     format!(
@@ -229,6 +277,7 @@ pub trait EngineSession: Send {
 /// A failed enqueue is not accepted input and must never result in a drain ACK.
 /// Keep the distinction between a stalled and disconnected worker explicit.
 #[cfg(any(
+    feature = "tinyasr",
     feature = "moonshine",
     feature = "parakeet-rs",
     feature = "parakeet-tdt",
@@ -318,12 +367,17 @@ mod tests {
     }
 
     #[test]
-    fn default_engine_prefers_nemotron_then_moonshine() {
-        #[cfg(feature = "parakeet-rs")]
+    fn default_engine_prefers_tinyasr_then_nemotron_then_moonshine() {
+        #[cfg(feature = "tinyasr")]
+        assert_eq!(EngineKind::DEFAULT, Some(EngineKind::TinyAsr));
+        #[cfg(all(not(feature = "tinyasr"), feature = "parakeet-rs"))]
         assert_eq!(EngineKind::DEFAULT, Some(EngineKind::ParakeetRs));
-        #[cfg(all(not(feature = "parakeet-rs"), feature = "moonshine"))]
+        #[cfg(all(
+            not(any(feature = "tinyasr", feature = "parakeet-rs")),
+            feature = "moonshine"
+        ))]
         assert_eq!(EngineKind::DEFAULT, Some(EngineKind::Moonshine));
-        #[cfg(not(any(feature = "parakeet-rs", feature = "moonshine")))]
+        #[cfg(not(any(feature = "tinyasr", feature = "parakeet-rs", feature = "moonshine")))]
         {
             assert_eq!(EngineKind::DEFAULT, None);
             let err = EngineKind::default_engine(None).unwrap_err().to_string();

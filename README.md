@@ -2,7 +2,10 @@
 
 # eaRS
 
-`eaRS` is a Rust-based streaming speech-to-text stack. Its server runs multilingual Nemotron (parakeet-rs, the default), Parakeet-TDT 0.6B v3 (multilingual, automatic language) or Moonshine Tiny or Small Streaming, plus optional transcribe.cpp GGUF models. The tool is delivered as a single CLI with three responsibilities:
+eaRS streams speech to text in Rust. Fresh servers use [TinyASR](#local-tinyasr)
+with automatic German and English recognition. You can add a local Cohere Nano
+pass for the final words or choose Nemotron, Parakeet-TDT, Moonshine or a
+transcribe.cpp GGUF model.
 
 - **Server management**: `ears server start|stop` launches and controls the inference backend. [Optional paired/open HTTPS management](docs/server-management.md) adds client pairing, revocation and status; model reload and native pairing UI remain separate.
 - **Client capture**: Running `ears` without subcommands streams microphone audio to the server and prints live transcripts.
@@ -13,7 +16,7 @@
 
 [`@byteowlz/ears-browser`](packages/browser/README.md) runs local streaming
 recognition with Moonshine for English and German or [TinyASR](packages/browser/README.md#local-tinyasr-streaming)
-for eight languages. Both use CPU/WebAssembly. An explicit eaRS WebSocket
+with 94 selectable output codes. Both run locally on CPU/WebAssembly. An explicit eaRS WebSocket
 adapter is also available. Callers own capture and UI.
 See the [runtime compatibility and browser proof](docs/browser-recognition.md).
 
@@ -50,7 +53,7 @@ just install-ears
 # Or use presets for specific configurations:
 just install-ears-metal         # macOS with Metal acceleration (Apple Silicon)
 just install-ears-cuda          # Linux/Windows with NVIDIA GPU (CUDA)
-just install-ears-default       # CPU only (parakeet-rs Nemotron)
+just install-ears-default       # CPU with TinyASR and Parakeet
 
 # Install with custom feature combinations
 just install-ears-features "apple,parakeet-rs,hooks"
@@ -72,6 +75,7 @@ The `just install-ears` command will:
 | `apple`    | Metal for transcribe-cpp                               |
 | `amd`      | Reserved (no effect yet)                               |
 | `directml` | Reserved (no effect yet)                               |
+| `tinyasr` | Local streaming, automatic language selection and verified model downloads (default) |
 | `parakeet-rs` | Nemotron cache-aware streaming through parakeet-rs (default feature; ONNX Runtime is loaded at runtime) |
 | `parakeet-tdt` | Parakeet-TDT 0.6B v3 utterance engine through parakeet-rs (default feature; same ONNX Runtime, no extra dependencies) |
 | `moonshine` | Optional native CPU Moonshine Tiny or Small Streaming, including local fine-tuned ORT exports |
@@ -85,14 +89,14 @@ The `just install-ears` command will:
 If you prefer not to use just:
 
 ```bash
-cargo install --locked --path .                               # Nemotron (parakeet-rs), CPU
-cargo install --locked --path . --features nvidia             # Nemotron with CUDA
-cargo install --locked --path . --features moonshine          # Nemotron + Moonshine
-cargo install --locked --path . --features apple,transcribe-cpp # Nemotron + transcribe.cpp (GGUF, Metal)
+cargo install --locked --path .                               # TinyASR + Parakeet, CPU
+cargo install --locked --path . --features nvidia             # add CUDA for Nemotron
+cargo install --locked --path . --features moonshine          # add Moonshine
+cargo install --locked --path . --features apple,transcribe-cpp # add transcribe.cpp (GGUF, Metal)
 cargo install --locked --path . --no-default-features --features moonshine # Moonshine only
 ```
 
-`parakeet-rs` is a default feature so a plain build has a working server engine.
+For a lightweight server build, use `--no-default-features --features tinyasr`.
 A build without any engine (`--no-default-features`, as used by the desktop
 client release) still provides the client, dictation and UI, but `ears server`
 refuses to start with "this build has no ASR engine".
@@ -297,12 +301,63 @@ If the local server is not running, `ears` will start it automatically before co
 ./target/release/ears server stop
 ```
 
+## Local TinyASR
+
+Start with `ears server start --bind 127.0.0.1:8765` for local use. The default
+`auto` mode detects German or English for each turn. The first run downloads
+about 71.5 MB for two recognizers, TinyLID and Silero. Audio stays on the
+server. A browser using the separate local SDK keeps audio on the device.
+
+```bash
+ears tinyasr list                 # output code, spoken class and pack
+ears tinyasr pull de en ja        # optional prefetch
+ears server start --engine tinyasr --tinyasr-lang auto:de,en,ja
+```
+
+A fixed code such as `de` skips detection and loads one pack. Use `auto-8`
+for German, English, French, Spanish, Italian, Portuguese, Russian and
+Ukrainian. For other combinations choose one output per spoken class,
+such as `auto:en,zh-Hant`. Each selected pack occupies memory on the
+server. Clients can switch to loaded codes listed in `capabilities.languages`.
+The [shared catalog](packages/browser/README.md#local-tinyasr-streaming)
+distinguishes 94 writing choices and 74 spoken classes.
+
+TinyASR verifies SHA-256 digests before loading. It checks
+`$XDG_DATA_HOME/ears/tinyasr-v1` (normally `~/.local/share/ears/tinyasr-v1`)
+and caches downloads under `ears/tinyasr/<revision>` in the OS cache.
+For offline use, pass `--tinyasr-model-dir DIR` with the original
+[`.tzf.gz` files, `silero_vad.onnx.gz` and, for automatic selection, `tinylid.bin.gz`](https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models).
+This disables TinyASR downloads. A missing or corrupt asset stops startup.
+
+### Optional Cohere Nano finals
+
+```bash
+cargo install --locked --path . --features transcribe-cpp
+ears server start --engine tinyasr --tinyasr-cohere-model cohere-transcribe-2.0-nano
+```
+
+The slug downloads a separate GGUF (about 528 MB). An existing Nano GGUF
+path works offline. On macOS, build with `--features apple,transcribe-cpp`
+to enable Metal. A requested model must load successfully at startup.
+During dictation TinyASR streams drafts. At a pause, stop or drain, Nano
+can revise the current turn before eaRS sends any words for insertion.
+Nano revisions carry the turn's onset without per-word alignment.
+If the language is unsupported, the model is busy, decoding fails, no text
+returns or the turn exceeds 30 seconds, eaRS keeps the TinyASR words.
+A silent turn never triggers a second pass.
+
+The default pause for a TinyASR server is 1.6 seconds to preserve language
+context through short pauses. Use `--boundary-vad-hangover-ms` to change it.
+Push-to-talk clients can end an active turn explicitly or drain on release.
+
 ## Server commands
 
 ```bash
 ears server start \
     [--bind 0.0.0.0:8765] \
-    [--engine parakeet-rs|parakeet-tdt|moonshine|transcribe-cpp|earlybird] \
+    [--engine tinyasr|parakeet-rs|parakeet-tdt|moonshine|transcribe-cpp|earlybird] \
+    [--tinyasr-lang auto|auto-8|auto:de,en,ja|de|...] [--tinyasr-model-dir DIR] \
+    [--tinyasr-cohere-model /path/to/nano.gguf] \
     [--parakeet-rs-model /path/to/nemotron-model] \
     [--parakeet-rs-lang auto|en|de|es|ja] \
     [--parakeet-tdt-model /path/to/tdt-onnx] [--parakeet-tdt-interim-ms 1000] \
@@ -316,7 +371,7 @@ ears server restart --engine parakeet-rs --parakeet-rs-lang de
 ```
 
 - `--bind`: Override the default bind address (`0.0.0.0:<port-from-config>`).
-- `--engine`: Choose the default engine. Builds with the `parakeet-rs` feature default to multilingual Nemotron (`parakeet-rs`, language `auto`), caching the public model on first start when no `[parakeet_rs].model_dir` is set; builds without it default to `moonshine`, and a build with neither refuses to start a server. `transcribe-cpp` / `moonshine` need their features. Kyutai has been removed: `--engine kyutai`, `--hf-repo` and `--with-kyutai` are rejected, and old `[storage]` / `[model]` config tables are ignored with a warning. The server refuses to start if the default engine cannot be loaded instead of silently serving another one. The legacy prkt-based `parakeet` engine and `parakeet-*` acceleration features have been removed; for Nemotron use `parakeet-rs` (with `nvidia` for CUDA).
+- `--engine` selects the starting engine. Fresh builds prefer TinyASR, then Nemotron, then Moonshine, depending on enabled features. With no explicit engine or TinyASR settings, existing Nemotron model, non-default language, thread settings or Nemotron CLI flags keep Nemotron as the default when compiled. Specify `--engine parakeet-rs` to keep using Nemotron on otherwise unconfigured servers. Kyutai has been removed: `--engine kyutai`, `--hf-repo` and `--with-kyutai` are rejected, and old `[storage]` / `[model]` config tables are ignored with a warning. The server refuses to start if the default engine cannot be loaded instead of silently serving another one. The legacy prkt-based `parakeet` engine and `parakeet-*` acceleration features have been removed; for Nemotron use `parakeet-rs` (with `nvidia` for CUDA).
 - `--parakeet-rs-model`: Override `[parakeet_rs].model_dir`. parakeet-rs loads ONNX Runtime >= 1.24 at runtime: set `ORT_DYLIB_PATH`, or the server looks next to the `ears` binary, its sibling `lib/`, `/opt/homebrew/lib`, `/usr/local/lib` and the usual Linux library directories (`brew install onnxruntime` / `pacman -S onnxruntime`).
 - `--parakeet-rs-lang`: Override `[parakeet_rs].language` (default `auto`); a dictation client `setlanguage` overrides it per session. The server advertises the codes it accepts in `capabilities.languages`, and Settings offers a Language field only when it does.
 - `--parakeet-tdt-model`: Parakeet-TDT directory (overrides `[parakeet_tdt].model_dir`) with `encoder-model.onnx` (+ `.data`, or the int8 variant), `decoder_joint-model.onnx` and `vocab.txt`. Setting it also loads the engine next to the default one. With `--engine parakeet-tdt` and no directory, the pinned fp32 export `istupakov/parakeet-tdt-0.6b-v3-onnx@8f23f0c0` (about 2.5 GB, CC-BY-4.0, of `nvidia/parakeet-tdt-0.6b-v3`) downloads into the HF cache with SHA-256 checks. See [Parakeet-TDT v3](#parakeet-tdt-v3) below.
@@ -573,6 +628,7 @@ $XDG_CONFIG_HOME/ears/config.toml
 
 Key sections:
 
+- `[tinyasr]` accepts `language`, `model_dir` and `cohere_model`. CLI flags override individual fields.
 - `[parakeet_rs]`: Set the default Nemotron model directory and multilingual language prompt. CLI server flags override these values; client `--lang` overrides the language per session.
 - `[parakeet_tdt]`: Parakeet-TDT v3 model directory, interim interval, model copies and threads (see [Parakeet-TDT v3](#parakeet-tdt-v3)).
 - `[transcribe_cpp]`: Set the default transcribe.cpp GGUF model path and language hint (requires the `transcribe-cpp` feature).

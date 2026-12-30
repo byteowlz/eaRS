@@ -1,12 +1,9 @@
 // Self-host this module and its manifest beside the separately built WASM.
 // Each worker owns a single serial recognizer. Only static asset GETs leave it.
-import { ASSETS } from "./tinyasr-assets.js";
+import { ASSETS, LANGUAGES, DETECTORS, SLOTS, PACKS } from "./tinyasr-assets.js";
 
 const RATE = 16000, FRAME = 512;
-// Order is part of the build-tinyasr.rs ABI. English always uses en-ru-uk.
-const LANGUAGES = ["de", "en", "fr", "es", "it", "pt", "ru", "uk"];
-const SLOTS = [0, 1, 0, 2, 2, 2, 1, 1];
-const FILES = ["silero_vad.onnx", "tinylid.bin", "fr-de.tzf.gz", "en-ru-uk.tzf.gz", "en-es-it-pt.tzf.gz"];
+const FILES = ["silero_vad.onnx", "tinylid.bin", ...PACKS.map(name => name + ".tzf.gz")];
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 async function fetchFile(file) {
@@ -44,6 +41,7 @@ async function checkedBytes(stream, file, size, hash, progress) {
 
 export async function readAsset(file, progress) {
 	const pin = ASSETS[file];
+	if (!pin?.rawSha256) throw new Error(`TinyASR asset not staged: ${file}`);
 	const response = await fetchFile(file);
 	const bytes = await checkedBytes(response.body, file, pin.bytes, pin.sha256, progress);
 	if (!file.endsWith(".gz")) return bytes;
@@ -51,28 +49,49 @@ export async function readAsset(file, progress) {
 	return checkedBytes(raw, file, pin.rawBytes, pin.rawSha256);
 }
 
-class Engine {
-	loaded = new Set();
+// A recognizer can live as long as its WASM instance. Keep the detector on
+// its own instance, so evicting an idle pack never resets Silero mid-turn.
+export class Engine {
+	decoders = new Map();
 
-	constructor(api, emit) {
-		this.api = api;
+	constructor(instantiate, emit, read = readAsset) {
+		this.instantiate = instantiate;
+		this.api = instantiate();
 		this.emit = emit;
+		this.read = read;
+	}
+
+	install(api, index, bytes) {
+		const ptr = api.file_buf(bytes.length);
+		if (!ptr) throw new Error("Cannot allocate TinyASR model buffer");
+		new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
+		if (api.load(index) !== 1) throw new Error(`Cannot initialize TinyASR ${FILES[index]}`);
 	}
 
 	async load(index) {
-		if (this.loaded.has(index)) return;
-		const bytes = await readAsset(FILES[index], this.emit);
-		const ptr = this.api.file_buf(bytes.length);
-		if (!ptr) throw new Error("Cannot allocate TinyASR model buffer");
-		new Uint8Array(this.api.memory.buffer, ptr, bytes.length).set(bytes);
-		if (this.api.load(index) !== 1) throw new Error(`Cannot initialize TinyASR ${FILES[index]}`);
-		this.loaded.add(index);
+		if (index < 2) {
+			const bytes = await this.read(FILES[index], this.emit);
+			this.install(this.api, index, bytes);
+			if (index === 0) this.vadBytes = bytes;
+			return;
+		}
+		let api = this.decoders.get(index);
+		if (api) this.decoders.delete(index);
+		else {
+			if (this.decoders.size >= 3) this.decoders.delete(this.decoders.keys().next().value);
+			const bytes = await this.read(FILES[index], this.emit);
+			api = this.instantiate();
+			this.install(api, 0, this.vadBytes);
+			this.install(api, index, bytes);
+		}
+		this.decoders.set(index, api);
+		return api;
 	}
 
-	copy(samples) {
-		const ptr = this.api.pcm(samples.length);
+	copy(samples, api = this.api) {
+		const ptr = api.pcm(samples.length);
 		if (!ptr) throw new Error("Cannot allocate TinyASR audio buffer");
-		new Float32Array(this.api.memory.buffer, ptr, samples.length).set(samples);
+		new Float32Array(api.memory.buffer, ptr, samples.length).set(samples);
 	}
 
 	vad(frame) {
@@ -86,25 +105,29 @@ class Engine {
 
 	detect(samples, mask) {
 		this.copy(samples);
-		const value = this.api.detect(samples.length, mask);
+		const value = this.api.detect_wide
+			? this.api.detect_wide(samples.length, ...mask)
+			: this.api.detect(samples.length, mask[0]);
 		if (value === -1) return null;
 		const index = Math.floor(value / 2), score = value - 2 * index;
-		if (!LANGUAGES[index] || !(mask & (1 << index)) || !(score >= 0 && score <= 1))
+		if (!LANGUAGES[index] || !(mask[index >>> 5] & (1 << (index % 32))) || !(score >= 0 && score <= 1))
 			throw new Error("Invalid TinyASR language prediction");
 		return { index, score };
 	}
 
 	async start(index) {
-		await this.load(2 + SLOTS[index]);
-		if (this.api.start(index) !== 1) throw new Error("Cannot start TinyASR session");
+		this.current = await this.load(2 + SLOTS[index]);
+		if (this.current.start(index) !== 1) throw new Error("Cannot start TinyASR session");
 	}
 
 	decode(samples) {
-		if (samples) this.copy(samples);
-		const size = this.api.feed(samples?.length ?? 0);
+		const api = this.current;
+		if (samples) this.copy(samples, api);
+		else this.current = undefined;
+		const size = api.feed(samples?.length ?? 0);
 		if (!size) throw new Error("TinyASR decoding failed");
-		const ptr = this.api.output();
-		return JSON.parse(decoder.decode(new Uint8Array(this.api.memory.buffer, ptr, size)));
+		const ptr = api.output();
+		return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, ptr, size)));
 	}
 }
 
@@ -152,7 +175,16 @@ export class TinyAsrStream {
 		this.emit = emit;
 		this.auto = language === "auto";
 		this.index = LANGUAGES.indexOf(language);
-		this.mask = languages.reduce((mask, lang) => mask | (1 << LANGUAGES.indexOf(lang)), 0);
+		this.mask = new Uint32Array(3);
+		const seen = new Set();
+		for (const code of this.auto ? languages : [language]) {
+			const index = LANGUAGES.indexOf(code);
+			if (index < 0 || seen.has(DETECTORS[index])) throw new Error("Invalid TinyASR language list");
+			if (!ASSETS[FILES[2 + SLOTS[index]]]) throw new Error(`TinyASR pack not staged for ${code}`);
+			seen.add(DETECTORS[index]);
+			this.mask[index >>> 5] |= 1 << (index % 32);
+		}
+		if (this.auto && seen.size < 2) throw new Error("TinyASR needs two or more languages");
 	}
 
 	async prepare() {
@@ -282,9 +314,15 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
 		try {
 			if (data.type === "init" && !stream) {
 				const code = await (await fetchFile("tinyasr.wasm")).arrayBuffer();
-				const { instance } = await WebAssembly.instantiate(code, { env: { seconds: () => performance.now() / 1000 } });
-				stream = new TinyAsrStream(new Engine(instance.exports, emit), emit, data);
+				const module = await WebAssembly.compile(code);
+				const imports = { env: { seconds: () => performance.now() / 1000 } };
+				const engine = new Engine(() => new WebAssembly.Instance(module, imports).exports, emit);
+				stream = new TinyAsrStream(engine, emit, data);
+				const wide = Boolean(engine.api.detect_wide);
+				if (!wide && data.languages.some(code => LANGUAGES.indexOf(code) >= 8))
+					throw new Error("Update tinyasr.wasm for additional languages");
 				await stream.prepare();
+				return self.postMessage({ done: true, wide });
 			} else if (data.type === "audio") await stream.push(data.samples);
 			else if (data.type === "end") await stream.closeTurn();
 			else throw new Error("Unexpected TinyASR request");

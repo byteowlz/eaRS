@@ -15,6 +15,7 @@ import type {
 } from "./types";
 
 export { TINYASR_LANGUAGES };
+export { TINYASR_AUTO_LANGUAGES, TINYASR_PACKS } from "./tinyasr-catalog";
 export type {
 	EarsLanguage,
 	TinyAsrLanguage,

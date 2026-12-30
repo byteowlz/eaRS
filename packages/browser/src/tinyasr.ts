@@ -1,3 +1,4 @@
+import { TINYASR_DETECTORS } from "./tinyasr-catalog";
 import { PcmResampler } from "./audio";
 import { TINYASR_LANGUAGES, type Emit, type RecognitionAdapter, type RecognitionOptions } from "./types";
 
@@ -18,6 +19,9 @@ export function validateTinyAsr(options: Options) {
 	if (!Array.isArray(enabled) || enabled.length < 2 || enabled.length > TINYASR_LANGUAGES.length ||
 		new Set(enabled).size !== enabled.length || !Array.from(enabled).every(lang => TINYASR_LANGUAGES.includes(lang)))
 		throw new Error("Automatic TinyASR requires at least two distinct supported languages");
+	const detectors = enabled.map(lang => TINYASR_DETECTORS[TINYASR_LANGUAGES.indexOf(lang)]);
+	if (new Set(detectors).size !== enabled.length)
+		throw new Error("TinyASR accepts only one script or variant per spoken language");
 }
 
 /** Send one request at a time. While an automatic turn loads its first pack,
@@ -47,11 +51,14 @@ export class TinyAsrAdapter implements RecognitionAdapter {
 			throw new Error("TinyASR needs a same-origin directory URL");
 		this.worker = new Worker(new URL("tinyasr-worker.js", url), { type: "module" });
 		const { language, languages = DEFAULT_LANGUAGES } = this.options;
-		await this.request({ type: "init", language, languages: language === "auto" ? languages : [language] });
+		const enabled = language === "auto" ? languages : [language];
+		const needsWide = enabled.some(lang => TINYASR_LANGUAGES.indexOf(lang) >= 8);
+		const wide = await this.request({ type: "init", language, languages: enabled });
+		if (needsWide && !wide) throw new Error("Update the TinyASR runtime for additional languages");
 	}
 
 	private request(message: object, transfer: Transferable[] = []) {
-		return new Promise<void>((resolve, reject) => {
+		return new Promise<boolean>((resolve, reject) => {
 			const worker = this.worker;
 			if (!worker) throw this.failure ?? new DOMException("Recognition cancelled", "AbortError");
 			const clear = () => {
@@ -66,7 +73,7 @@ export class TinyAsrAdapter implements RecognitionAdapter {
 			worker.onmessageerror = () => fail(new Error("Invalid TinyASR worker response"));
 			worker.onmessage = ({ data }) => {
 				if (data?.event) this.emit(data.event);
-				else if (data?.done) { clear(); resolve(); }
+				else if (data?.done) { clear(); resolve(data.wide === true); }
 				else fail(new Error(data?.error || "Invalid TinyASR worker response"));
 			};
 			try { worker.postMessage(message, transfer); }

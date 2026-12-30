@@ -22,8 +22,7 @@ struct Args {
     #[arg(long)]
     bind: Option<String>,
 
-    /// Select default STT engine (parakeet-rs when this build includes it,
-    /// else moonshine)
+    /// Select the STT engine. Defaults to TinyASR, then parakeet-rs or Moonshine when compiled.
     #[arg(long, value_enum)]
     engine: Option<EngineArg>,
 
@@ -44,13 +43,17 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_boundary_vad: bool,
 
-    /// Silence before closing an utterance and flushing its trailing word.
-    #[arg(long, default_value_t = 300)]
-    boundary_vad_hangover_ms: usize,
+    /// Silence before closing a turn, in ms (TinyASR 1600, other engines 300).
+    #[arg(long)]
+    boundary_vad_hangover_ms: Option<usize>,
 
     /// Maximum number of concurrent streaming sessions handled in parallel
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
+
+    #[cfg(feature = "tinyasr")]
+    #[command(flatten)]
+    tinyasr: ears::config::TinyAsrConfig,
 
     /// Local Moonshine Tiny or Small Streaming ORT bundle, including a fine-tuned
     /// decoder export. Unset downloads the public German base into HF_HOME/moonshine.
@@ -129,6 +132,17 @@ fn build_server_options(args: &Args) -> Result<server::ServerOptions> {
     // Before touching config: an engine-less build must fail without side effects.
     let default_engine = EngineArg::default_engine(args.engine)?;
     let config = AppConfig::load()?;
+    #[cfg(feature = "tinyasr")]
+    let tinyasr = args.tinyasr.with_defaults(&config.tinyasr);
+    #[cfg(all(feature = "tinyasr", feature = "parakeet-rs"))]
+    let default_engine = default_engine.local_default(
+        args.engine,
+        &tinyasr,
+        &config.parakeet_rs,
+        args.parakeet_rs_model.is_some()
+            || args.parakeet_rs_lang.is_some()
+            || args.parakeet_rs_threads.is_some(),
+    );
 
     let bind_addr = args
         .bind
@@ -139,7 +153,8 @@ fn build_server_options(args: &Args) -> Result<server::ServerOptions> {
     transcription.timestamps = args.timestamps;
     transcription.vad = args.vad;
     transcription.boundary_vad = !args.no_boundary_vad;
-    transcription.boundary_vad_hangover_ms = args.boundary_vad_hangover_ms;
+    transcription.boundary_vad_hangover_ms =
+        default_engine.boundary_hangover_ms(args.boundary_vad_hangover_ms);
 
     Ok(server::ServerOptions {
         bind_addr,
@@ -149,6 +164,8 @@ fn build_server_options(args: &Args) -> Result<server::ServerOptions> {
         enable_listener_mode: config.server.enable_listener_mode,
         listener_tokens: config.server.listener_tokens.clone(),
         default_engine,
+        #[cfg(feature = "tinyasr")]
+        tinyasr,
         #[cfg(feature = "moonshine")]
         moonshine_adaptive_gain: args.moonshine_adaptive_gain,
         #[cfg(feature = "moonshine")]

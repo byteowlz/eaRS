@@ -8,6 +8,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
+    pub tinyasr: TinyAsrConfig,
+    #[serde(default)]
     pub parakeet_rs: ParakeetRsConfig,
     #[serde(default)]
     pub parakeet_tdt: ParakeetTdtConfig,
@@ -35,6 +37,40 @@ pub struct AppConfig {
     pub replacement: ReplacementConfig,
     #[serde(default)]
     pub transcripts: TranscriptHistoryConfig,
+}
+
+/// Shared by the foreground server, the standalone binary and background starts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "tinyasr", derive(clap::Args))]
+#[serde(default)]
+pub struct TinyAsrConfig {
+    /// Explicit local TinyASR runtime directory. Disables model downloads.
+    #[cfg_attr(feature = "tinyasr", arg(long = "tinyasr-model-dir"))]
+    pub model_dir: Option<String>,
+    /// TinyASR output code, auto (German and English), auto-8 or auto:de,en,fr.
+    #[cfg_attr(feature = "tinyasr", arg(long = "tinyasr-lang"))]
+    pub language: Option<String>,
+    /// Opt in to local Cohere Nano finals with a GGUF path or cohere-transcribe-2.0-nano.
+    #[cfg_attr(feature = "tinyasr", arg(long = "tinyasr-cohere-model"))]
+    pub cohere_model: Option<String>,
+}
+
+#[cfg(feature = "tinyasr")]
+impl TinyAsrConfig {
+    pub fn is_configured(&self) -> bool {
+        self.model_dir.is_some() || self.language.is_some() || self.cohere_model.is_some()
+    }
+
+    pub fn with_defaults(&self, file: &Self) -> Self {
+        Self {
+            model_dir: self.model_dir.clone().or_else(|| file.model_dir.clone()),
+            language: self.language.clone().or_else(|| file.language.clone()),
+            cohere_model: self
+                .cohere_model
+                .clone()
+                .or_else(|| file.cohere_model.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,6 +493,7 @@ impl Default for SubsConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            tinyasr: TinyAsrConfig::default(),
             parakeet_rs: ParakeetRsConfig::default(),
             parakeet_tdt: ParakeetTdtConfig::default(),
             parakeet_ultra: ParakeetUltraConfig::default(),

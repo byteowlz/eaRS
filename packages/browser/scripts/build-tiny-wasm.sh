@@ -33,6 +33,8 @@ sha256() {
 revision=c2e03f26442ab2e4b9e14c3919a85eede2f86d84
 license=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 source_manifest=47d35f0e606e414104a9d249dba99cc15c35fc46922544ad4a499fce8c7102c8
+# eaRS changes only the optional TinyPar test fixture path (see vendor/tinyasr/PROVENANCE.md).
+ears_manifest=cc9c4e0200e0ad13fb20b35b0c18424876f0eef8bd55366fc7207cf114113a2b
 if [ -L "$1/src" ] || [ -L "$1/LICENSE" ] || [ ! -f "$1/LICENSE" ]; then
     echo "Expected src/ and LICENSE from dkaraush/tinyasr $revision." >&2
     exit 1
@@ -43,6 +45,9 @@ trap 'exit 1' HUP INT TERM
 cp -RP "$1/src" "$work/src"
 cp "$1/LICENSE" "$work/LICENSE"
 cp "$(dirname "$0")/build-$target.rs" "$work/bridge.rs"
+if [ "$target" = tinyasr ]; then
+    node "$(dirname "$0")/generate-tinyasr.mjs" --rust > "$work/catalog.rs"
+fi
 
 (
     cd "$work"
@@ -56,8 +61,9 @@ cp "$(dirname "$0")/build-$target.rs" "$work/bridge.rs"
     while IFS= read -r file; do
         sha256 "$file"
     done < files > manifest
-    if [ "$(sha256 LICENSE | cut -d ' ' -f 1)" != "$license" ] ||
-       [ "$(sha256 manifest | cut -d ' ' -f 1)" != "$source_manifest" ]; then
+    actual=$(sha256 manifest | cut -d ' ' -f 1)
+    if [ "$(sha256 LICENSE | cut -d ' ' -f 1)" != "$license" ] || \
+       { [ "$actual" != "$source_manifest" ] && [ "$actual" != "$ears_manifest" ]; }; then
         echo "TinyASR source or LICENSE mismatch. Use dkaraush/tinyasr $revision." >&2
         exit 1
     fi

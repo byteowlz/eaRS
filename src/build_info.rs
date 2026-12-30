@@ -8,6 +8,7 @@ pub fn json() -> serde_json::Value {
         "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "client_vad":cfg!(feature="client-vad"),
         "speaker_fastdiar":cfg!(feature="speaker-fastdiar"),
+        "tinyasr":cfg!(feature="tinyasr"),
         "moonshine":cfg!(feature="moonshine"),
         "parakeet_rs":cfg!(feature="parakeet-rs"),
         "parakeet_tdt":cfg!(feature="parakeet-tdt"),

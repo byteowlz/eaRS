@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-- The browser SDK adds an opt-in TinyASR streaming provider for eight languages.
+- Fresh servers now use TinyASR for local German and English streaming.
+  Use `ears tinyasr list` and `ears tinyasr pull` to select other packs.
+  Builds with `transcribe-cpp` can optionally use Cohere Nano for finals.
+  Existing explicit engine selections still apply. [Setup](README.md#local-tinyasr)
+
+- The browser SDK adds an opt-in TinyASR streaming provider with 94 output codes.
+  For automatic mode choose one output per spoken class from the staged packs.
+  Update the worker, WASM and SDK together to use the expanded catalog.
   It can select a language per utterance and load the matching pack on demand.
   The offline TinyLID build now verifies the Apache 2.0 source license alongside
   its existing source digest. See the [staging instructions](packages/browser/README.md#local-tinyasr-streaming).

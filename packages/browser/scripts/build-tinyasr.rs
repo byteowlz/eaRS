@@ -3,14 +3,7 @@
 use std::{cell::RefCell, fmt::Write};
 use tinyasr::{Event, Files, Models, Options, Session, Vad, VadState, Word, lid::Model};
 
-const LANGS: [&str; 8] = ["de", "en", "fr", "es", "it", "pt", "ru", "uk"];
-// English always uses en-ru-uk, even when en-es-it-pt is already resident.
-const SLOT: [usize; 8] = [0, 1, 0, 2, 2, 2, 1, 1];
-const PACKS: [&[&str]; 3] = [
-    &["fr", "de"],
-    &["en", "ru", "uk"],
-    &["en", "es", "it", "pt"],
-];
+include!("catalog.rs");
 
 #[derive(Default)]
 struct Worker {
@@ -19,7 +12,7 @@ struct Worker {
     vad: Option<(Vad, Vec<u8>)>,
     vad_state: VadState,
     lid: Option<Model>,
-    packs: [Option<&'static Models>; PACKS.len()],
+    packs: Vec<Option<&'static Models>>,
     stream: Option<Session<'static>>,
     out: String,
 }
@@ -64,6 +57,7 @@ impl Worker {
             }
             2.. => {
                 let slot = index - 2;
+                self.packs.resize(PACKS.len(), None);
                 let pack = self.packs.get_mut(slot)?;
                 if pack.is_some() {
                     return None;
@@ -88,14 +82,14 @@ impl Worker {
     fn start(&mut self, index: usize) -> Option<()> {
         self.stream = None;
         self.out.clear();
-        let model = self.packs[*SLOT.get(index)?]?;
+        let model = self.packs.get(*SLOT.get(index)?)?.as_ref()?;
         let options = Options {
             // SAFETY: the worker imports a monotonic seconds clock with no reentry.
             clock: Some(Box::new(|| unsafe { seconds() })),
             beam: 4,
             ..Default::default()
         };
-        self.stream = Some(Session::new(model, LANGS[index], options).ok()?);
+        self.stream = Some(Session::new(*model, LANGS[index], options).ok()?);
         Some(())
     }
 
@@ -184,8 +178,18 @@ pub extern "C" fn reset_vad() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn detect(n: usize, mask: usize) -> f64 {
-    if mask == 0 || mask >= 1 << LANGS.len() {
+pub extern "C" fn detect(n: usize, mask: u32) -> f64 {
+    // Preserve the original eight-language ABI for existing hosts.
+    if mask > 255 {
+        return -1.0;
+    }
+    detect_wide(n, mask, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn detect_wide(n: usize, low: u32, middle: u32, high: u32) -> f64 {
+    let mask = low as u128 | ((middle as u128) << 32) | ((high as u128) << 64);
+    if mask == 0 || mask >> LANGS.len() != 0 {
         return -1.0;
     }
     WORKER

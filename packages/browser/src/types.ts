@@ -1,7 +1,9 @@
+import { TINYASR_LANGUAGES } from "./tinyasr-catalog";
+export { TINYASR_LANGUAGES };
+
 /** The remote server and local engines have separate language sets. */
 export type MoonshineLanguage = "en" | "de";
 export type EarsLanguage = MoonshineLanguage | "es";
-export const TINYASR_LANGUAGES = Object.freeze(["de", "en", "fr", "es", "it", "pt", "ru", "uk"] as const);
 export type TinyAsrLanguage = typeof TINYASR_LANGUAGES[number];
 export type RecognitionLanguage = EarsLanguage | TinyAsrLanguage;
 export type RecognitionProvider = "moonshine" | "ears" | "tinyasr";
@@ -67,7 +69,7 @@ export type RecognitionOptions = {
 			provider: "tinyasr";
 			runtimeBaseUrl: string;
 			language: "auto";
-			/** Narrow detection to these languages. Defaults to German and English. */
+			/** Use at most one output per spoken language. Defaults to German and English. */
 			languages?: readonly TinyAsrLanguage[];
 		}
 	| {

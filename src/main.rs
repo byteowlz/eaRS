@@ -74,10 +74,26 @@ enum Commands {
     #[cfg(feature = "speaker-fastdiar")]
     #[command(subcommand)]
     Speaker(speaker_cli::SpeakerCommand),
+    /// Inspect and download the pinned on-device TinyASR language packs.
+    #[cfg(feature = "tinyasr")]
+    #[command(subcommand)]
+    Tinyasr(TinyAsrCommand),
     /// List and download transcribe.cpp models.
     #[cfg(feature = "transcribe-cpp")]
     #[command(subcommand)]
     Models(ModelsCommand),
+}
+
+#[cfg(feature = "tinyasr")]
+#[derive(Subcommand)]
+enum TinyAsrCommand {
+    /// List output codes, automatic choices and their model packs without downloading.
+    List,
+    /// Verify or download the models for one or more output codes, e.g. de en.
+    Pull {
+        #[arg(required = true, value_delimiter = ',')]
+        codes: Vec<String>,
+    },
 }
 
 #[cfg(feature = "transcribe-cpp")]
@@ -346,8 +362,7 @@ struct ServerStartArgs {
     #[arg(long)]
     bind: Option<String>,
 
-    /// Select default STT engine (parakeet-rs when this build includes it,
-    /// else moonshine)
+    /// Select the STT engine. Defaults to TinyASR, then parakeet-rs or Moonshine when compiled.
     #[arg(long, value_enum)]
     engine: Option<EngineArg>,
 
@@ -363,13 +378,17 @@ struct ServerStartArgs {
     #[arg(long, default_value_t = false)]
     vad: bool,
 
-    /// Silence before closing an utterance and flushing its trailing word.
-    #[arg(long, default_value_t = 300)]
-    boundary_vad_hangover_ms: usize,
+    /// Silence before closing a turn, in ms (TinyASR 1600, other engines 300).
+    #[arg(long)]
+    boundary_vad_hangover_ms: Option<usize>,
 
     /// Maximum number of concurrent streaming sessions handled in parallel
     #[arg(long, default_value_t = 8)]
     max_sessions: usize,
+
+    #[cfg(feature = "tinyasr")]
+    #[command(flatten)]
+    tinyasr: ears::config::TinyAsrConfig,
 
     /// Local Moonshine Tiny or Small Streaming ORT bundle, including a fine-tuned
     /// decoder export. Unset downloads the public German base into HF_HOME/moonshine.
@@ -442,8 +461,10 @@ impl Default for ServerStartArgs {
             cpu: false,
             timestamps: false,
             vad: false,
-            boundary_vad_hangover_ms: 300,
+            boundary_vad_hangover_ms: None,
             max_sessions: 8,
+            #[cfg(feature = "tinyasr")]
+            tinyasr: Default::default(),
             #[cfg(feature = "moonshine")]
             moonshine_model: None,
             #[cfg(feature = "moonshine")]
@@ -523,6 +544,26 @@ async fn main() -> Result<()> {
         }
         #[cfg(feature = "speaker-fastdiar")]
         Some(Commands::Speaker(command)) => return speaker_cli::handle(command),
+        #[cfg(feature = "tinyasr")]
+        Some(Commands::Tinyasr(command)) => {
+            use server::tinyasr_assets::{detector_for, languages, pack_for, pull};
+            match command {
+                TinyAsrCommand::List => {
+                    println!("Code\tTinyLID\tPack");
+                    for code in languages() {
+                        let mode = detector_for(code).unwrap_or("-");
+                        if let Some(pack) = pack_for(code) {
+                            println!("{code}\t{mode}\t{pack}");
+                        }
+                    }
+                }
+                TinyAsrCommand::Pull { codes } => {
+                    pull(&codes)?;
+                    println!("Verified TinyASR assets for {}", codes.join(", "));
+                }
+            }
+            return Ok(());
+        }
         #[cfg(feature = "transcribe-cpp")]
         Some(Commands::Models(models_cmd)) => {
             handle_models_command(models_cmd)?;
@@ -1225,9 +1266,20 @@ fn append_server_args(cmd: &mut ProcessCommand, args: &ServerStartArgs) {
     if args.vad {
         cmd.arg("--vad");
     }
-    cmd.arg("--boundary-vad-hangover-ms")
-        .arg(args.boundary_vad_hangover_ms.to_string());
+    if let Some(ms) = args.boundary_vad_hangover_ms {
+        cmd.arg("--boundary-vad-hangover-ms").arg(ms.to_string());
+    }
     cmd.arg("--max-sessions").arg(args.max_sessions.to_string());
+    #[cfg(feature = "tinyasr")]
+    for (flag, value) in [
+        ("--tinyasr-model-dir", &args.tinyasr.model_dir),
+        ("--tinyasr-lang", &args.tinyasr.language),
+        ("--tinyasr-cohere-model", &args.tinyasr.cohere_model),
+    ] {
+        if let Some(value) = value {
+            cmd.arg(flag).arg(value);
+        }
+    }
     #[cfg(feature = "moonshine")]
     if args.moonshine_adaptive_gain {
         cmd.arg("--moonshine-adaptive-gain");
@@ -1278,6 +1330,17 @@ fn build_server_options(args: &ServerStartArgs) -> Result<server::ServerOptions>
     // Before touching config: an engine-less build must fail without side effects.
     let default_engine = EngineArg::default_engine(args.engine)?;
     let config = AppConfig::load()?;
+    #[cfg(feature = "tinyasr")]
+    let tinyasr = args.tinyasr.with_defaults(&config.tinyasr);
+    #[cfg(all(feature = "tinyasr", feature = "parakeet-rs"))]
+    let default_engine = default_engine.local_default(
+        args.engine,
+        &tinyasr,
+        &config.parakeet_rs,
+        args.parakeet_rs_model.is_some()
+            || args.parakeet_rs_lang.is_some()
+            || args.parakeet_rs_threads.is_some(),
+    );
 
     let bind_addr = args
         .bind
@@ -1287,7 +1350,8 @@ fn build_server_options(args: &ServerStartArgs) -> Result<server::ServerOptions>
     let mut transcription = TranscriptionOptions::default();
     transcription.timestamps = args.timestamps;
     transcription.vad = args.vad;
-    transcription.boundary_vad_hangover_ms = args.boundary_vad_hangover_ms;
+    transcription.boundary_vad_hangover_ms =
+        default_engine.boundary_hangover_ms(args.boundary_vad_hangover_ms);
 
     Ok(server::ServerOptions {
         bind_addr,
@@ -1297,6 +1361,8 @@ fn build_server_options(args: &ServerStartArgs) -> Result<server::ServerOptions>
         enable_listener_mode: config.server.enable_listener_mode,
         listener_tokens: config.server.listener_tokens.clone(),
         default_engine,
+        #[cfg(feature = "tinyasr")]
+        tinyasr,
         #[cfg(feature = "moonshine")]
         moonshine_adaptive_gain: args.moonshine_adaptive_gain,
         #[cfg(feature = "moonshine")]
@@ -2095,24 +2161,81 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tinyasr")]
+    #[test]
+    fn tinyasr_restart_forwards_flags_and_merges_file_settings() {
+        let flags = [
+            "--engine",
+            "tinyasr",
+            "--tinyasr-lang",
+            "auto:de,en,fr",
+            "--tinyasr-cohere-model",
+            "nano.gguf",
+            "--boundary-vad-hangover-ms",
+            "300",
+        ];
+        let cli =
+            Cli::try_parse_from(["ears", "server", "restart"].into_iter().chain(flags)).unwrap();
+        let Some(Commands::Server(ServerCommand::Restart(args))) = cli.command else {
+            panic!("expected restart");
+        };
+        let file: ears::config::TinyAsrConfig =
+            toml::from_str("language='ja'\nmodel_dir='/offline'").unwrap();
+        let merged = args.tinyasr.with_defaults(&file);
+        assert_eq!(merged.language.as_deref(), Some("auto:de,en,fr"));
+        assert_eq!(merged.model_dir.as_deref(), Some("/offline"));
+        assert_eq!(merged.cohere_model.as_deref(), Some("nano.gguf"));
+        let mut cmd = ProcessCommand::new("ears");
+        append_server_args(&mut cmd, &args);
+        let argv = cmd
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>();
+        for pair in flags.chunks_exact(2) {
+            assert!(argv.windows(2).any(|p| p == pair));
+        }
+        assert_eq!(
+            EngineArg::TinyAsr.boundary_hangover_ms(args.boundary_vad_hangover_ms),
+            300
+        );
+        assert_eq!(EngineArg::TinyAsr.boundary_hangover_ms(None), 1600);
+    }
+
+    #[cfg(all(feature = "tinyasr", feature = "parakeet-rs"))]
+    #[test]
+    fn fresh_servers_prefer_tinyasr_while_preserving_nemotron_settings() {
+        let mut config = AppConfig::default();
+        let resolve = |c: &AppConfig, requested| {
+            EngineArg::default_engine(requested).unwrap().local_default(
+                requested,
+                &c.tinyasr,
+                &c.parakeet_rs,
+                false,
+            )
+        };
+        assert_eq!(resolve(&config, None), EngineArg::TinyAsr);
+        config.parakeet_rs.model_dir = Some("model".into());
+        assert_eq!(resolve(&config, None), EngineArg::ParakeetRs);
+        assert_eq!(
+            resolve(&config, Some(EngineArg::TinyAsr)),
+            EngineArg::TinyAsr
+        );
+        config.tinyasr.language = Some("de".into());
+        assert_eq!(resolve(&config, None), EngineArg::TinyAsr);
+        assert_eq!(
+            resolve(&config, Some(EngineArg::ParakeetRs)),
+            EngineArg::ParakeetRs
+        );
+    }
+
     #[test]
     fn server_start_args_defaults_match_expected() {
         let args = ServerStartArgs::default();
         assert_eq!(args.engine, None);
-        // Multilingual Nemotron whenever the build has it, else Moonshine,
-        // else a clear error instead of a server that cannot transcribe.
-        #[cfg(feature = "parakeet-rs")]
         assert_eq!(
-            EngineArg::default_engine(args.engine).unwrap(),
-            EngineArg::ParakeetRs
+            EngineArg::default_engine(args.engine).ok(),
+            EngineArg::DEFAULT
         );
-        #[cfg(all(not(feature = "parakeet-rs"), feature = "moonshine"))]
-        assert_eq!(
-            EngineArg::default_engine(args.engine).unwrap(),
-            EngineArg::Moonshine
-        );
-        #[cfg(not(any(feature = "parakeet-rs", feature = "moonshine")))]
-        assert!(EngineArg::default_engine(args.engine).is_err());
         let cli = Cli::try_parse_from(["ears", "server", "restart"]).unwrap();
         let Some(Commands::Server(ServerCommand::Restart(parsed))) = cli.command else {
             panic!("expected server restart command");

@@ -168,3 +168,18 @@ test("finish preserves a failed pack's cause instead of reporting cancellation",
 	r.feed(new Float32Array(2400));
 	await expect(r.finish()).rejects.toThrow("Model fetch failed");
 });
+
+test("shared speech classes require an explicit writing choice, and legacy workers only handle v1", async () => {
+	const { r } = setup();
+	for (const languages of [["sr","sr_latn"], ["zh-Hant","zh-Hans"], ["ar-EG","en","ar"], ["no-Nynorsk","no-Bokmål"]])
+		await expect(r.prepare({ ...options, languages })).rejects.toThrow("one script");
+	expect(workers).toHaveLength(0);
+	await expect(r.prepare({ ...options, languages: ["de","zh-Hant"] })).rejects.toThrow("Update");
+	expect(workers[0].terminated).toBe(true);
+	globalThis.Worker = class extends LocalWorker {
+		done() { this.send({ done: true, wide: true }); }
+	};
+	await r.prepare({ ...options, languages: ["ku-Kurmanji", "ku-Sorani", "zh-Hant"] });
+	expect(workers[1].messages[0].languages).toEqual(["ku-Kurmanji", "ku-Sorani", "zh-Hant"]);
+	r.cancel();
+});

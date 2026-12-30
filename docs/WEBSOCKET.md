@@ -271,7 +271,10 @@ Sent for each transcribed word:
 `end_time` may be `null` for words still being processed.
 
 `word` messages are append-only: a client can type them as they arrive. Their
-granularity depends on the engine. Nemotron (`parakeet-rs`) emits words while
+granularity depends on the engine. TinyASR sends stable words as it commits
+them. With [Cohere Nano finals](../README.md#optional-cohere-nano-finals)
+the server holds those words until the turn closes or exceeds 30 seconds.
+Nano revisions use the turn onset with a null end time. Nemotron (`parakeet-rs`) emits words while
 you speak; Moonshine and Parakeet-TDT (`parakeet-tdt`) emit the words of an
 utterance together when it ends (the server's speech boundary, a drain or a
 stop).
@@ -280,7 +283,7 @@ stop).
 
 A revisable preview of the session transcript (committed words plus the
 tentative rest of the current utterance). Each `interim` replaces the previous
-one; it is never typed. Moonshine, transcribe.cpp and Parakeet-TDT send them;
+one. Clients only type committed words. TinyASR, Moonshine, transcribe.cpp and Parakeet-TDT send previews.
 Parakeet-TDT re-decodes the current utterance every `interim_interval_ms` of
 audio (default 1000, configurable with `--parakeet-tdt-interim-ms`):
 
@@ -658,7 +661,9 @@ ears server start [OPTIONS]
 Options:
 
 - `--bind <addr>`: Bind address (default: `0.0.0.0:<config-port>`)
-- `--engine <name>`: Default engine (`parakeet-rs` when compiled, else `moonshine`)
+- `--engine <name>` selects the default. Fresh servers prefer `tinyasr`, then `parakeet-rs`, then `moonshine` when compiled.
+- `--tinyasr-lang` sets the starting code or automatic group, defaulting to German and English.
+- `--boundary-vad-hangover-ms` controls the pause that closes a turn. Defaults are 1600 ms for TinyASR and 300 ms otherwise.
 - `--cpu`: Force parakeet-rs CPU execution (otherwise its GPU provider when available)
 - `--timestamps`: Include word-level timestamps
 - `--vad`: Reported in `status` (boundaries come from the ingress VAD)

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { readAsset, TinyAsrStream } from "../scripts/tinyasr-worker.js";
-import { ASSETS } from "../scripts/tinyasr-assets.js";
-import { TINYASR_LANGUAGES } from "../src/index";
+import { Engine, readAsset, TinyAsrStream } from "../scripts/tinyasr-worker.js";
+import { ASSETS, PACKS } from "../scripts/tinyasr-assets.js";
+import { TINYASR_LANGUAGES, TINYASR_PACKS } from "../src/index";
 
 const pcm = n => new Float32Array(n).fill(0.1);
 function joined(chunks) {
@@ -26,7 +26,7 @@ async function fixture(language = "auto", predictions = [], languages = ["de", "
 		load: async i => { loads.push(i); },
 		vad: frame => frame[0] ? 1 : 0,
 		reset() {},
-		detect: (_, mask) => { masks.push(mask); return predictions.shift() ?? null; },
+		detect: (_, mask) => { masks.push([...mask]); return predictions.shift() ?? null; },
 		start: async index => { starts.push(index); current = []; audio.push(current); },
 		decode: chunk => {
 			if (!chunk) return [result("completed")];
@@ -42,7 +42,7 @@ async function fixture(language = "auto", predictions = [], languages = ["de", "
 test("fixed modes select the right shared pack, avoid LID and reuse sessions across turns", async () => {
 	for (const [i, lang] of TINYASR_LANGUAGES.entries()) {
 		const f = await fixture(lang, [], [lang]);
-		expect(f.loads).toEqual([0, [2,3,2,4,4,4,3,3][i]]);
+		expect(f.loads).toEqual([0, 2 + PACKS.indexOf(TINYASR_PACKS[lang])]);
 		await f.stream.push(pcm(1024));
 		await f.stream.closeTurn();
 		await f.stream.closeTurn();
@@ -93,7 +93,7 @@ test("detection buffers and replays the prefix and fractional VAD tail exactly o
 	const source = Float32Array.from({length: 41313}, (_, i) => (1 + i % 127) / 128);
 	for (let i = 0; i < source.length; i += 479) await f.stream.push(source.subarray(i, i + 479));
 	await f.stream.closeTurn();
-	expect(f.masks).toEqual([3,3]);
+	expect(f.masks).toEqual([[3,0,0],[3,0,0]]);
 	expect(f.starts).toEqual([1]);
 	expect(joined(f.audio[0])).toEqual(source);
 	expect(f.events.filter(e => e.type === "language")).toEqual([{type: "language", language: "en", score: 0.99}]);
@@ -105,7 +105,7 @@ test("Silero pause ends one turn and lets the next use another language", async 
 	await f.stream.push(new Float32Array(512 * 50));
 	await f.stream.push(pcm(512 * 10));
 	await f.stream.closeTurn();
-	expect(f.masks).toEqual([36,36]);
+	expect(f.masks).toEqual([[36,0,0],[36,0,0]]);
 	expect(f.starts).toEqual([2,5]);
 	expect(f.events.filter(e => e.type === "speech").map(e => e.active)).toEqual([true,false,true,false]);
 	expect(f.events.filter(e => e.type === "completed").map(e => e.interval.start)).toEqual([0, 110 * 512 / 16000]);
@@ -207,4 +207,39 @@ test("filtered retry requires the same language and never changes model input", 
 			expect(f.events.find(e => e.type === "language").language).toBeNull();
 		}
 	}
+});
+
+test("the wide mask preserves all three words including the sign bits", async () => {
+	const indices = [0,31,32,63,64,93];
+	const codes = indices.map(i => TINYASR_LANGUAGES[i]);
+	const f = await fixture("auto", [{index: 93, score: 1}], codes);
+	await f.stream.push(pcm(25600));
+	expect(f.masks).toEqual([[0x80000001,0x80000001,0x20000001]]);
+	expect(f.events.find(e => e.type === "language").language).toBe("zh-Hant");
+	await expect(fixture("auto", [], ["de", "zh-Hant", "zh-Hans"])).rejects.toThrow("Invalid");
+});
+
+test("the detector rejects an unrequested language even when the low bit matches", () => {
+	const engine = new Engine(() => ({
+		memory: { buffer: new ArrayBuffer(16) },
+		pcm: () => 4,
+		detect_wide: (n,a,b,c) => {
+			expect([n,a,b,c]).toEqual([1,1,1,0]);
+			return 2 * 64 + 0.9;
+		},
+	}));
+	expect(() => engine.detect(pcm(1), [1,1,0])).toThrow("Invalid");
+});
+
+test("at most three recent packs stay reachable, with the detector kept independently", async () => {
+	const files = [];
+	const engine = new Engine(() => ({
+		memory: { buffer: new ArrayBuffer(16) }, file_buf: () => 4, load: () => 1,
+	}), () => {}, async file => { files.push(file); return new Uint8Array(1); });
+	const detector = engine.api;
+	for (const i of [0,1,2,3,4,2,5,3]) await engine.load(i);
+	expect(engine.api).toBe(detector);
+	expect([...engine.decoders.keys()]).toEqual([2,5,3]);
+	expect(files).toEqual(["silero_vad.onnx","tinylid.bin","fr-de.tzf.gz","en-ru-uk.tzf.gz",
+		"en-es-it-pt.tzf.gz","am.tzf.gz","en-ru-uk.tzf.gz"]);
 });

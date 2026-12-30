@@ -28,6 +28,12 @@ mod engine;
 pub mod listener;
 #[cfg(feature = "moonshine")]
 mod moonshine;
+#[cfg(feature = "tinyasr")]
+mod tinyasr;
+#[cfg(feature = "tinyasr")]
+pub mod tinyasr_assets;
+#[cfg(all(feature = "tinyasr", feature = "transcribe-cpp"))]
+mod tinyasr_cohere;
 
 #[cfg(all(unix, feature = "cohere-redux"))]
 mod cohere_redux;
@@ -44,6 +50,7 @@ mod parakeet_tdt;
 #[cfg(feature = "parakeet-ultra")]
 mod parakeet_ultra;
 #[cfg(any(
+    feature = "tinyasr",
     feature = "parakeet-rs",
     feature = "parakeet-tdt",
     feature = "transcribe-cpp",
@@ -279,6 +286,8 @@ pub struct ServerOptions {
     pub enable_listener_mode: bool,
     pub listener_tokens: Vec<String>,
     pub default_engine: EngineKind,
+    #[cfg(feature = "tinyasr")]
+    pub tinyasr: crate::config::TinyAsrConfig,
     #[cfg(feature = "moonshine")]
     pub moonshine_model_dir: Option<PathBuf>,
     #[cfg(feature = "moonshine")]
@@ -300,6 +309,36 @@ pub struct ServerOptions {
     pub transcribe_cpp_lang: Option<String>,
 }
 
+#[cfg(feature = "tinyasr")]
+fn tinyasr_config(
+    cfg: &crate::config::TinyAsrConfig,
+    _cpu: bool,
+) -> Result<tinyasr::TinyAsrEngineConfig> {
+    anyhow::ensure!(
+        !cfg.model_dir
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty()),
+        "TinyASR model directory must not be empty"
+    );
+    let finalizer = match cfg.cohere_model.as_deref() {
+        None => None,
+        #[cfg(feature = "transcribe-cpp")]
+        Some(spec) => Some(tinyasr_cohere::load(spec, _cpu)?),
+        #[cfg(not(feature = "transcribe-cpp"))]
+        Some(_) => {
+            anyhow::bail!("TinyASR Cohere finals require a build with --features transcribe-cpp")
+        }
+    };
+    Ok(tinyasr::TinyAsrEngineConfig {
+        model_dir: cfg
+            .model_dir
+            .as_deref()
+            .map(crate::replacement::expand_tilde),
+        language: cfg.language.clone().unwrap_or_else(|| "auto".into()),
+        finalizer,
+    })
+}
+
 pub async fn run(options: ServerOptions) -> Result<()> {
     let _pid_guard = create_pid_guard()?;
     let config = AppConfig::load()?;
@@ -312,6 +351,12 @@ pub async fn run(options: ServerOptions) -> Result<()> {
     let batch_size = options.max_parallel_sessions.max(1);
     #[allow(unused_mut)] // engine-less client builds register nothing
     let mut engine_manager = EngineManager::new();
+
+    #[cfg(feature = "tinyasr")]
+    if options.default_engine == EngineKind::TinyAsr || options.tinyasr.is_configured() {
+        let config = tinyasr_config(&options.tinyasr, options.cpu)?;
+        engine_manager.register(Arc::new(tinyasr::TinyAsrEngine::new(config, batch_size)?));
+    }
 
     #[cfg(feature = "moonshine")]
     if options.default_engine == EngineKind::Moonshine || options.moonshine_model_dir.is_some() {

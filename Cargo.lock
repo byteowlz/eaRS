@@ -2604,6 +2604,7 @@ dependencies = [
  "dirs 6.0.0",
  "ed25519-dalek",
  "enigo",
+ "flate2",
  "fs2",
  "futures",
  "futures-util",
@@ -2635,6 +2636,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "time",
+ "tinyasr",
  "tokio",
  "tokio-tungstenite",
  "toml 0.9.12+spec-1.1.0",
@@ -9439,6 +9441,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

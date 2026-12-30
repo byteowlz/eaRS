@@ -389,7 +389,7 @@ install-all:
     fi
 
     # Build feature list with all supported engines and hooks
-    FEATURES=("parakeet-rs" "transcribe-cpp" "hooks")
+    FEATURES=("tinyasr" "parakeet-rs" "transcribe-cpp" "hooks")
     if [[ "$MOONSHINE_SUPPORTED" == true ]]; then FEATURES+=("moonshine"); fi
 
     if [[ -n "$ACCEL_FEATURE" ]]; then
@@ -427,7 +427,7 @@ install-all:
                 *) echo "Invalid choice, using auto-detected"; ;;
             esac
             
-            FEATURES=("parakeet-rs" "transcribe-cpp" "hooks")
+            FEATURES=("tinyasr" "parakeet-rs" "transcribe-cpp" "hooks")
             if [[ "$MOONSHINE_SUPPORTED" == true ]]; then FEATURES+=("moonshine"); fi
             if [[ -n "$ACCEL_FEATURE" ]]; then
                 FEATURES=("$ACCEL_FEATURE" "${FEATURES[@]}")
@@ -520,7 +520,7 @@ install-ears:
     ./scripts/install-ears.sh
 
 # Install ears with specific features (e.g., just install-ears-features "nvidia,parakeet-rs")
-# Available features: nvidia, apple, amd, directml, parakeet-rs, transcribe-cpp, moonshine, hooks
+# Available features: nvidia, apple, amd, directml, tinyasr, parakeet-rs, transcribe-cpp, moonshine, hooks
 # Combine multiple features with commas: "nvidia,parakeet-rs" or "apple,parakeet-rs,transcribe-cpp,hooks"
 install-ears-features features:
     #!/usr/bin/env bash
@@ -561,7 +561,7 @@ install-ears-features features:
         *,moonshine,*) bash ./scripts/install-moonshine-runtime.sh ;;
     esac
 
-# Install ears with default features (CPU parakeet-rs Nemotron)
+# Install ears with default features (CPU TinyASR and Parakeet)
 install-ears-default:
     #!/usr/bin/env bash
     set -euo pipefail
